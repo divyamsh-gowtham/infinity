@@ -10,6 +10,6 @@ xset -dpms
 
 # Nothing here should be interactive, so blank the root window to the HMI
 # ground colour: this is what shows during the moment before first paint.
-xsetroot -solid "#0A0E11" 2>/dev/null
+xsetroot -solid "#F2F5F7" 2>/dev/null
 
 exec python3 /home/jark/proinspect/kiosk.py

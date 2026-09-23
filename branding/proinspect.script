@@ -1,10 +1,10 @@
 // ProInspect boot splash.
-// Centres the wordmark on the HMI ground colour and runs three pulsing dots
+// Centres the wordmark on the HMI ground colour (light) and runs three pulsing dots
 // beneath it, so the panel shows the product from firmware handover onward
 // and never reveals the operating system underneath.
 
-Window.SetBackgroundTopColor(0.039, 0.055, 0.067);      // #0A0E11
-Window.SetBackgroundBottomColor(0.039, 0.055, 0.067);
+Window.SetBackgroundTopColor(0.949, 0.961, 0.969);      // #F2F5F7
+Window.SetBackgroundBottomColor(0.949, 0.961, 0.969);
 
 screen_w = Window.GetWidth();
 screen_h = Window.GetHeight();
@@ -45,7 +45,7 @@ Plymouth.SetRefreshFunction(RefreshCallback);
 // filesystem check or a passphrase prompt. Routine boot stays silent.
 status_y = dot_y + 60;
 fun ShowMessage(text) {
-    msg.image  = Image.Text(text, 0.51, 0.58, 0.64);
+    msg.image  = Image.Text(text, 0.36, 0.44, 0.49);
     msg.sprite = Sprite(msg.image);
     msg.sprite.SetPosition((screen_w - msg.image.GetWidth()) / 2, status_y, 2);
 }

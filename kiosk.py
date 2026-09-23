@@ -71,9 +71,9 @@ class Kiosk(Gtk.Window):
         s.set_enable_html5_local_storage(True)
 
     def _paint_background(self):
-        """Match the page ground so no white flash shows before first paint."""
+        """Match the page ground so no flash of a different colour precedes paint."""
         rgba = Gdk.RGBA()
-        rgba.parse("#0A0E11")
+        rgba.parse("#F2F5F7")
         self.webview.set_background_color(rgba)
 
     def _on_load_changed(self, _webview, event):
