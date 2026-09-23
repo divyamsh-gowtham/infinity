@@ -90,10 +90,26 @@ def _process(raw16):
     bgr = cv2.cvtColor(mono8, cv2.COLOR_BayerGR2BGR)   # BA10 == SGRBG -> GRBG
     bgr = cv2.resize(bgr, (OUT_W, OUT_H), interpolation=cv2.INTER_AREA)
 
-    means = bgr.reshape(-1, 3).mean(0) + 1e-6          # raw Bayer skews green
+    # Gray-world white balance. Raw Bayer skews green (twice the photosites),
+    # but clipped pixels must be excluded from the estimate: once a channel
+    # saturates it no longer reports scene colour, and including it drags the
+    # gains so highlights come out tinted.
+    flat = bgr.reshape(-1, 3)
+    usable = flat[flat.max(1) < 245]
+    if usable.shape[0] < 500:                          # almost everything clipped
+        usable = flat
+    means = usable.mean(0) + 1e-6
     gains = means.mean() / means
     _wb = gains if _wb is None else 0.9 * _wb + 0.1 * gains
-    return np.clip(bgr * _wb, 0, 255).astype(np.uint8)
+
+    out = np.clip(bgr.astype(np.float32) * _wb, 0, 255)
+    # Near the top of the range, fade toward neutral. Gains applied to an
+    # already-clipped pixel can only invent colour, which is what turned blown
+    # highlights pink.
+    top = bgr.max(2, keepdims=True).astype(np.float32)
+    t = np.clip((top - 230.0) / 25.0, 0, 1)
+    out = out * (1 - t) + out.mean(2, keepdims=True) * t
+    return out.astype(np.uint8)
 
 
 def capture_loop():
