@@ -46,7 +46,14 @@ Develop the UI without disturbing the running panel:
 ```bash
 DISPLAY=:0 python3 kiosk.py --windowed            # windowed, on the panel's X
 DISPLAY=:0 python3 kiosk.py --url http://…        # point at a served page
+DISPLAY=:0 python3 kiosk.py --hide-cursor         # blank the pointer
 ```
+
+**The mouse pointer is visible by default.** Pass `--hide-cursor` only once the
+station is driven by a touchscreen — blanking it on a mouse-driven unit makes
+the machine look broken. The flag blanks the GDK cursor *and* sets
+`html.nocursor` so the CSS follows; both are needed, since hiding only one
+leaves the pointer visible over part of the window.
 
 `Ctrl+Shift+Q` is the deliberate service exit — systemd restarts it within 3 s.
 

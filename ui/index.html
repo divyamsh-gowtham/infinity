@@ -6,170 +6,327 @@
 <style>
   /* Local fonts only - this screen must render with no network at boot. */
   :root{
-    --ground:#F2F5F7;
-    --panel:#FFFFFF;
-    --line:#DBE3E9;
-    --line-soft:#EAEFF3;
+    --ground:#EDF1F4;
+    --card:#FFFFFF;
+    --line:#DCE4EA;
+    --line-soft:#E9EEF2;
     --ink:#12202A;
-    --ink-dim:#5C6F7D;
+    --ink-2:#3C4E5B;
+    --ink-dim:#6B7C89;
     /* Brand navy, sampled from the ProInspect Systems mark. */
-    --accent:#28465A;
-    --accent-soft:#E4EAEF;
+    --brand:#28465A;
+    --brand-lo:#35596F;
+    --brand-hi:#1D3446;
     --ok:#1B7A4B;
-    --ok-soft:#E0F0E7;
     --warn:#8E5D06;
-    --warn-soft:#FAEED6;
     --fail:#B0271D;
-    --fail-soft:#FADEDB;
     --sans:"Liberation Sans","DejaVu Sans",sans-serif;
     --mono:"DejaVu Sans Mono","Liberation Mono",monospace;
+    --r:14px;
   }
   *{box-sizing:border-box;margin:0;padding:0}
   html,body{height:100%;overflow:hidden}
   body{
     background:var(--ground);color:var(--ink);font-family:var(--sans);
     display:flex;flex-direction:column;
-    cursor:none;user-select:none;-webkit-user-select:none;
+    user-select:none;-webkit-user-select:none;
   }
+  /* The pointer is only hidden when the host passes --hide-cursor, which is
+     for touchscreen-only panels. A mouse-driven station needs to see it. */
+  html.nocursor, html.nocursor *{cursor:none!important}
+  [data-screen]{cursor:pointer}
 
-  /* ---- top status strip ---- */
+  /* ================= top bar ================= */
   .topbar{
-    flex:0 0 auto;display:flex;align-items:center;gap:20px;
-    padding:14px 30px;border-bottom:1px solid var(--line);background:var(--panel);
+    flex:0 0 auto;display:flex;align-items:center;gap:18px;
+    padding:11px 22px;background:var(--card);border-bottom:1px solid var(--line);
   }
-  .brandmark{display:flex;align-items:baseline;gap:10px}
-  .brandmark .p{font-size:19px;font-weight:700;letter-spacing:-.4px}
-  .brandmark .p span{color:var(--accent)}
-  .brandmark .v{font-family:var(--mono);font-size:11px;color:var(--ink-dim)}
+  /* Only the eye mark goes in the bar - the full lockup's wordmark is
+     illegible at this height and duplicates the text beside it. */
+  .topbar .logo{height:34px;width:auto;display:none}
+  .topbar .logo.ready{display:block}
+  .topbar .wm{font-size:17px;font-weight:700;letter-spacing:-.3px}
+  .topbar .wm span{color:var(--brand)}
+  .rule{width:1px;height:30px;background:var(--line)}
+  .station .t{font-size:15px;font-weight:700;letter-spacing:-.2px;line-height:1.2}
+  .station .s{
+    font-family:var(--mono);font-size:9.5px;letter-spacing:.17em;
+    text-transform:uppercase;color:var(--ink-dim);margin-top:3px;
+  }
   .topbar .spacer{flex:1}
-  .pill{
-    display:inline-flex;align-items:center;gap:8px;font-family:var(--mono);
-    font-size:11px;letter-spacing:.09em;text-transform:uppercase;
-    padding:5px 12px;border-radius:20px;border:1px solid var(--line);color:var(--ink-dim);
+  .clock{text-align:right;line-height:1.15}
+  .clock .hm{font-size:21px;font-weight:700;font-variant-numeric:tabular-nums;letter-spacing:-.4px}
+  .clock .dt{font-family:var(--mono);font-size:10px;color:var(--ink-dim);margin-top:2px}
+  .iconbtn{
+    width:38px;height:38px;border-radius:50%;border:1px solid var(--line);
+    background:var(--card);display:grid;place-items:center;color:var(--ink-dim);
   }
-  .dot{width:7px;height:7px;border-radius:50%;background:var(--ink-dim);flex:0 0 auto}
-  .pill.ok{color:var(--ok);border-color:#BFE0CE;background:var(--ok-soft)}
-  .pill.ok .dot{background:var(--ok)}
-  .pill.warn{color:var(--warn);border-color:#E8D3A4;background:var(--warn-soft)}
-  .pill.warn .dot{background:var(--warn)}
+  .iconbtn svg{width:17px;height:17px}
 
-  /* ---- centre stage ---- */
-  main{
-    flex:1;display:flex;flex-direction:column;
-    align-items:center;justify-content:center;gap:34px;padding:40px;
+  /* ================= grid ================= */
+  .grid{
+    flex:1;display:grid;gap:13px;padding:15px 22px;
+    grid-template-columns:repeat(4,1fr);
+    grid-template-rows:repeat(3,1fr);
+    min-height:0;
   }
-  .wordmark{text-align:center}
-  /* The company mark. Sized to its 1.56:1 aspect; the text wordmark below
-     stays as a fallback so the panel is never blank if the file is missing. */
-  .wordmark img{width:470px;display:none}
-  .wordmark img.ready{display:block;margin:0 auto}
-  .wordmark img.ready ~ h1{display:none}
-  /* The mark already carries the company name, so the tagline tightens to it. */
-  .wordmark img.ready ~ .tag{margin-top:18px}
-  .wordmark h1{
-    font-size:clamp(54px,9vw,104px);font-weight:700;letter-spacing:-3px;line-height:1;
+  .tile{
+    position:relative;overflow:hidden;border-radius:var(--r);
+    background:var(--card);border:1px solid var(--line);
+    padding:20px 22px;display:flex;flex-direction:column;justify-content:flex-end;
+    box-shadow:0 1px 2px rgba(18,32,42,.04);
+    transition:transform .12s ease, box-shadow .12s ease, border-color .12s ease;
   }
-  .wordmark h1 span{color:var(--accent)}
-  .wordmark .tag{
-    margin-top:14px;font-family:var(--mono);font-size:13px;letter-spacing:.34em;
-    text-transform:uppercase;color:var(--ink-dim);
+  .tile:active{transform:scale(.985);box-shadow:0 1px 2px rgba(18,32,42,.07)}
+  .tile:focus-visible{outline:3px solid var(--brand);outline-offset:2px}
+  .tile h2{font-size:19px;font-weight:700;letter-spacing:-.35px;line-height:1.15}
+  .tile p{font-size:12.5px;color:var(--ink-dim);margin-top:5px;line-height:1.4;max-width:30ch}
+  /* Faint outline glyph, bled off the top-right corner as in the reference. */
+  .tile .gl{
+    position:absolute;top:-14px;right:-10px;width:126px;height:126px;
+    color:var(--brand);opacity:.13;pointer-events:none;
+  }
+  .tile .gl svg{width:100%;height:100%;fill:none;stroke:currentColor;
+    stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
+  .badge{
+    position:absolute;top:16px;left:22px;
+    font-family:var(--mono);font-size:9px;letter-spacing:.15em;text-transform:uppercase;
+    color:var(--ink-dim);background:var(--ground);border:1px solid var(--line-soft);
+    padding:3px 8px;border-radius:5px;
   }
 
-  .state{
-    display:flex;align-items:center;gap:14px;
-    padding:16px 30px;border:1px solid var(--line);border-radius:10px;
-    background:var(--panel);box-shadow:0 1px 2px rgba(18,32,42,.04),0 8px 24px rgba(18,32,42,.06);
+  /* ---- hero ---- */
+  .hero{
+    grid-column:span 2;grid-row:span 2;
+    background:linear-gradient(145deg,var(--brand-lo) 0%,var(--brand) 46%,var(--brand-hi) 100%);
+    border-color:transparent;color:#fff;padding:34px 36px;
+    box-shadow:0 2px 4px rgba(29,52,70,.18),0 14px 34px rgba(29,52,70,.16);
   }
-  .state .lamp{
-    width:11px;height:11px;border-radius:50%;background:var(--accent);
-    box-shadow:0 0 0 0 rgba(40,70,90,.5);animation:pulse 2.4s ease-out infinite;
+  .hero h2{font-size:42px;letter-spacing:-1.3px}
+  .hero p{color:rgba(255,255,255,.82);font-size:15px;margin-top:11px;max-width:40ch}
+  .hero .gl{
+    top:50%;right:38px;transform:translateY(-50%);
+    width:300px;height:300px;color:#fff;opacity:.16;
   }
-  @keyframes pulse{
-    0%{box-shadow:0 0 0 0 rgba(40,70,90,.4)}
-    70%{box-shadow:0 0 0 13px rgba(40,70,90,0)}
-    100%{box-shadow:0 0 0 0 rgba(40,70,90,0)}
+  .hero .gl svg{stroke-width:2.2}
+  .start{
+    margin-top:22px;align-self:flex-start;display:inline-flex;align-items:center;gap:9px;
+    background:rgba(255,255,255,.14);border:1px solid rgba(255,255,255,.3);
+    color:#fff;font-family:var(--mono);font-size:12px;letter-spacing:.11em;
+    text-transform:uppercase;padding:10px 18px;border-radius:8px;
   }
-  .state .txt{font-size:16px}
-  .state .txt b{font-weight:600}
-  .state .txt em{font-style:normal;display:block;font-size:12.5px;color:var(--ink-dim);margin-top:3px}
+  .start svg{width:13px;height:13px;fill:none;stroke:currentColor;stroke-width:2}
 
-  /* ---- bottom telemetry ---- */
+  /* ================= bottom bar ================= */
   .botbar{
-    flex:0 0 auto;display:grid;grid-template-columns:repeat(4,1fr);
-    border-top:1px solid var(--line);background:var(--panel);
+    flex:0 0 auto;display:flex;align-items:center;gap:22px;
+    padding:9px 22px;background:var(--card);border-top:1px solid var(--line);
+    font-size:11.5px;color:var(--ink-dim);
   }
-  .botbar div{padding:13px 30px;border-right:1px solid var(--line-soft)}
-  .botbar div:last-child{border-right:0;text-align:right}
-  .botbar dt{
-    font-family:var(--mono);font-size:10px;letter-spacing:.13em;
-    text-transform:uppercase;color:var(--ink-dim);margin-bottom:4px;
-  }
-  .botbar dd{font-family:var(--mono);font-size:14px;font-variant-numeric:tabular-nums}
+  .st{display:inline-flex;align-items:center;gap:7px;font-weight:600;color:var(--ink-2)}
+  .st .d{width:7px;height:7px;border-radius:50%;background:var(--ink-dim)}
+  .st.ok  .d{background:var(--ok)}
+  .st.off .d{background:var(--ink-dim)}
+  .st.warn .d{background:var(--warn)}
+  .botbar .unit{font-family:var(--mono);color:var(--ink-dim)}
+  .botbar .spacer{flex:1}
+  .botbar .by{font-family:var(--mono);font-size:10px;letter-spacing:.06em}
 
-  @media (prefers-reduced-motion:reduce){.state .lamp{animation:none}}
+  /* ================= not-built overlay ================= */
+  .sheet{
+    position:fixed;inset:0;background:rgba(18,32,42,.42);
+    display:none;place-items:center;z-index:50;
+  }
+  .sheet.on{display:grid}
+  .sheet .box{
+    background:var(--card);border-radius:16px;padding:34px 40px;text-align:center;
+    box-shadow:0 20px 60px rgba(18,32,42,.3);min-width:380px;
+  }
+  .sheet h3{font-size:22px;letter-spacing:-.4px}
+  .sheet p{color:var(--ink-dim);font-size:13.5px;margin-top:9px}
+  .sheet .k{
+    display:inline-block;margin-top:20px;font-family:var(--mono);font-size:11px;
+    letter-spacing:.1em;text-transform:uppercase;color:var(--brand);
+    border:1px solid var(--line);border-radius:8px;padding:9px 16px;
+  }
+  @media (prefers-reduced-motion:reduce){*{transition:none!important}}
 </style>
 </head>
 <body>
 
-  <div class="topbar">
-    <div class="brandmark">
-      <div class="p">Pro<span>Inspect</span></div>
-      <div class="v" id="ver">v0.1.0</div>
+<div class="topbar">
+  <img class="logo" id="logo" src="logo-icon.png" alt="">
+  <div class="wm">Pro<span>Inspect</span></div>
+  <div class="rule"></div>
+  <div class="station">
+    <div class="t">Code Inspection Station</div>
+    <div class="s">Inline OCR &amp; print verification</div>
+  </div>
+  <div class="spacer"></div>
+  <div class="clock">
+    <div class="hm" id="hm">--:--</div>
+    <div class="dt" id="dt">&mdash;</div>
+  </div>
+  <div class="iconbtn" data-screen="Power">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+         stroke-linecap="round"><path d="M12 3v9"/><path d="M6.3 6.3a8 8 0 1 0 11.4 0"/></svg>
+  </div>
+</div>
+
+<div class="grid" id="grid">
+
+  <!-- primary action: the only thing an operator touches during a run -->
+  <div class="tile hero" tabindex="0" data-screen="Inspection">
+    <div class="gl"><svg viewBox="0 0 100 100">
+      <path d="M8 30V14a6 6 0 0 1 6-6h16"/><path d="M70 8h16a6 6 0 0 1 6 6v16"/>
+      <path d="M92 70v16a6 6 0 0 1-6 6H70"/><path d="M30 92H14a6 6 0 0 1-6-6V70"/>
+      <path d="M26 50h48"/><circle cx="50" cy="50" r="13"/>
+    </svg></div>
+    <h2>Inspection</h2>
+    <p>Run the line &mdash; read each code and verify print quality against the loaded job.</p>
+    <div class="start">Start
+      <svg viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></svg>
     </div>
-    <div class="spacer"></div>
-    <div class="pill warn"><span class="dot"></span>Camera idle</div>
-    <div class="pill ok"><span class="dot"></span>System OK</div>
   </div>
 
-  <main>
-    <div class="wordmark">
-      <img id="logo" src="logo.png" alt="ProInspect">
-      <h1>Pro<span>Inspect</span></h1>
-      <div class="tag">Inline Code Inspection</div>
-    </div>
-    <div class="state">
-      <span class="lamp"></span>
-      <div class="txt">
-        <b>System ready</b>
-        <em>No inspection job loaded &mdash; awaiting configuration</em>
-      </div>
-    </div>
-  </main>
+  <div class="tile" tabindex="0" data-screen="Teach Mode">
+    <span class="badge">Setup</span>
+    <div class="gl"><svg viewBox="0 0 100 100">
+      <path d="M50 12a24 24 0 0 0-14 43.5V66h28V55.5A24 24 0 0 0 50 12Z"/>
+      <path d="M40 76h20"/><path d="M43 86h14"/>
+    </svg></div>
+    <h2>Teach Mode</h2>
+    <p>Learn a golden sample and set the expected code format.</p>
+  </div>
 
-  <dl class="botbar">
-    <div><dt>Unit</dt><dd id="host">&mdash;</dd></div>
-    <div><dt>Camera</dt><dd>AR0234 GS</dd></div>
-    <div><dt>Uptime</dt><dd id="up">00:00:00</dd></div>
-    <div><dt>Time</dt><dd id="clock">--:--:--</dd></div>
-  </dl>
+  <div class="tile" tabindex="0" data-screen="Calibration">
+    <span class="badge">Setup</span>
+    <div class="gl"><svg viewBox="0 0 100 100">
+      <circle cx="50" cy="50" r="30"/><circle cx="50" cy="50" r="13"/>
+      <path d="M50 8v16M50 76v16M8 50h16M76 50h16"/>
+    </svg></div>
+    <h2>Calibration</h2>
+    <p>Camera focus, scale and exposure against the target.</p>
+  </div>
+
+  <div class="tile" tabindex="0" data-screen="Job Library">
+    <div class="gl"><svg viewBox="0 0 100 100">
+      <path d="M50 14 14 32l36 18 36-18-36-18Z"/><path d="M14 50l36 18 36-18"/>
+      <path d="M14 68l36 18 36-18"/>
+    </svg></div>
+    <h2>Job Library</h2>
+    <p>Saved products, code formats and tolerances.</p>
+  </div>
+
+  <div class="tile" tabindex="0" data-screen="Reports">
+    <div class="gl"><svg viewBox="0 0 100 100">
+      <path d="M14 86h72"/><path d="M28 86V52"/><path d="M47 86V26"/>
+      <path d="M66 86V62"/><path d="M84 86V40"/>
+    </svg></div>
+    <h2>Reports</h2>
+    <p>Yield, reject history and the fail gallery.</p>
+  </div>
+
+  <div class="tile" tabindex="0" data-screen="Diagnostics">
+    <span class="badge">Service</span>
+    <div class="gl"><svg viewBox="0 0 100 100">
+      <rect x="12" y="26" width="76" height="52" rx="8"/>
+      <circle cx="50" cy="52" r="15"/><path d="M36 26l6-10h16l6 10"/>
+    </svg></div>
+    <h2>Diagnostics</h2>
+    <p>Live camera view, lighting check and test capture.</p>
+  </div>
+
+  <div class="tile" tabindex="0" data-screen="Network">
+    <span class="badge">System</span>
+    <div class="gl"><svg viewBox="0 0 100 100">
+      <path d="M16 46a48 48 0 0 1 68 0"/><path d="M29 59a30 30 0 0 1 42 0"/>
+      <path d="M41 71a13 13 0 0 1 18 0"/><circle cx="50" cy="82" r="3.5"/>
+    </svg></div>
+    <h2>Network</h2>
+    <p>Wi-Fi, LAN and the remote dashboard link.</p>
+  </div>
+
+  <div class="tile" tabindex="0" data-screen="Settings">
+    <span class="badge">System</span>
+    <div class="gl"><svg viewBox="0 0 100 100">
+      <circle cx="50" cy="50" r="14"/>
+      <path d="M50 10v10M50 80v10M10 50h10M80 50h10M22 22l7 7M71 71l7 7M78 22l-7 7M29 71l-7 7"/>
+      <circle cx="50" cy="50" r="30"/>
+    </svg></div>
+    <h2>Settings</h2>
+    <p>Station name, units, operators and time.</p>
+  </div>
+
+  <div class="tile" tabindex="0" data-screen="Power">
+    <span class="badge">System</span>
+    <div class="gl"><svg viewBox="0 0 100 100">
+      <path d="M50 14v34"/><path d="M28 28a30 30 0 1 0 44 0"/>
+    </svg></div>
+    <h2>Power</h2>
+    <p>Restart or shut the station down safely.</p>
+  </div>
+
+</div>
+
+<div class="botbar">
+  <span class="st warn" id="camst"><span class="d"></span>Camera idle</span>
+  <span class="st off" id="netst"><span class="d"></span>Dashboard offline</span>
+  <span class="unit" id="unit">&mdash;</span>
+  <span class="spacer"></span>
+  <span class="by">ProInspect Systems &middot; <span id="ver">v0.1.0</span></span>
+</div>
+
+<div class="sheet" id="sheet">
+  <div class="box">
+    <h3 id="sheetTitle">Screen</h3>
+    <p>This screen is not built yet.</p>
+    <div class="k">Touch anywhere to go back</div>
+  </div>
+</div>
 
 <script>
-  // Show the logo image only once it has actually decoded, so a missing or
-  // broken file leaves the text wordmark in place rather than a broken icon.
+  // Show the mark only once it decodes, so a missing file leaves the text
+  // wordmark rather than a broken-image icon.
   (function(){
-    var img = document.getElementById('logo');
-    img.addEventListener('load', function(){ img.classList.add('ready'); });
+    var l = document.getElementById('logo');
+    l.addEventListener('load', function(){ l.classList.add('ready'); });
   })();
 
-  // Everything here is placeholder telemetry; the real values arrive when the
-  // inspection service is wired in.
-  var boot = Date.now();
+  // ---- clock -------------------------------------------------------------
+  var DAYS   = ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'];
+  var MONTHS = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
   function pad(n){ return String(n).padStart(2,'0'); }
   function tick(){
-    var now = new Date();
-    document.getElementById('clock').textContent =
-      pad(now.getHours())+':'+pad(now.getMinutes())+':'+pad(now.getSeconds());
-    var s = Math.floor((Date.now()-boot)/1000);
-    document.getElementById('up').textContent =
-      pad(Math.floor(s/3600))+':'+pad(Math.floor(s/60)%60)+':'+pad(s%60);
+    var d = new Date();
+    document.getElementById('hm').textContent = pad(d.getHours())+':'+pad(d.getMinutes());
+    document.getElementById('dt').textContent =
+      DAYS[d.getDay()]+' '+d.getDate()+' '+MONTHS[d.getMonth()];
   }
-  tick(); setInterval(tick,1000);
+  tick(); setInterval(tick, 1000);
 
-  // Injected by the kiosk host so the screen can name the machine it runs on.
-  window.setUnit = function(name){ document.getElementById('host').textContent = name; };
+  // ---- tile routing ------------------------------------------------------
+  // Every tile is a placeholder until its screen exists; the sheet keeps the
+  // panel honest about that rather than doing nothing when touched.
+  var sheet = document.getElementById('sheet');
+  function openSheet(name){
+    document.getElementById('sheetTitle').textContent = name;
+    sheet.classList.add('on');
+  }
+  sheet.addEventListener('click', function(){ sheet.classList.remove('on'); });
+
+  document.querySelectorAll('[data-screen]').forEach(function(el){
+    el.addEventListener('click', function(){ openSheet(el.dataset.screen); });
+    el.addEventListener('keydown', function(e){
+      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openSheet(el.dataset.screen); }
+    });
+  });
+
+  // ---- injected by the kiosk host ---------------------------------------
+  window.setUnit    = function(n){ document.getElementById('unit').textContent = 'Station '+n; };
   window.setVersion = function(v){ document.getElementById('ver').textContent = 'v'+v; };
 
-  // An appliance screen never shows a context menu or a text caret.
+  // An appliance screen never shows a context menu or a drag ghost.
   document.addEventListener('contextmenu', function(e){ e.preventDefault(); });
   document.addEventListener('dragstart',  function(e){ e.preventDefault(); });
 </script>

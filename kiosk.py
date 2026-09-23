@@ -8,7 +8,7 @@ needs no browser install and none of Chromium's memory footprint.
 
 The UI is HTML so the same pages can later be served to the LAN dashboard.
 
-    proinspect/kiosk.py [--url URL] [--windowed]
+    proinspect/kiosk.py [--url URL] [--windowed] [--hide-cursor]
 """
 
 import argparse
@@ -34,9 +34,10 @@ RELOAD_DELAY_SECONDS = 3
 
 
 class Kiosk(Gtk.Window):
-    def __init__(self, url, windowed=False):
+    def __init__(self, url, windowed=False, hide_cursor=False):
         super().__init__(title="ProInspect")
         self.url = url
+        self.hide_cursor = hide_cursor
         self.set_default_size(1920, 1080)
         self.connect("destroy", Gtk.main_quit)
         self.connect("key-press-event", self._on_key)
@@ -81,17 +82,21 @@ class Kiosk(Gtk.Window):
             unit = socket.gethostname()
             js = (f"window.setUnit && window.setUnit({unit!r});"
                   f"window.setVersion && window.setVersion({VERSION!r});")
+            if self.hide_cursor:
+                js += "document.documentElement.classList.add('nocursor');"
             # evaluate_javascript arrived in WebKit 2.40; keep the old call as a
             # fallback so this runs on older JetPack images too.
             if hasattr(self.webview, "evaluate_javascript"):
                 self.webview.evaluate_javascript(js, -1, None, None, None, None, None)
             else:
                 self.webview.run_javascript(js, None, None, None)
-            # The pointer is meaningless on a panel with no mouse attached.
-            window = self.get_window()
-            if window is not None:
-                window.set_cursor(Gdk.Cursor.new_for_display(Gdk.Display.get_default(),
-                                                             Gdk.CursorType.BLANK_CURSOR))
+            # Only blank the pointer when asked. A touchscreen-only panel wants it
+            # gone; anything driven by a mouse needs to see where it is pointing.
+            if self.hide_cursor:
+                window = self.get_window()
+                if window is not None:
+                    window.set_cursor(Gdk.Cursor.new_for_display(Gdk.Display.get_default(),
+                                                                 Gdk.CursorType.BLANK_CURSOR))
 
     def _on_load_failed(self, _webview, _event, failing_uri, error):
         print(f"[kiosk] load failed: {failing_uri}: {error.message}", file=sys.stderr)
@@ -123,6 +128,8 @@ def main():
                     help="page to display (default: bundled HMI)")
     ap.add_argument("--windowed", action="store_true",
                     help="run in a window instead of fullscreen (development)")
+    ap.add_argument("--hide-cursor", action="store_true",
+                    help="blank the mouse pointer (touchscreen-only panels)")
     args = ap.parse_args()
 
     if not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
@@ -130,7 +137,7 @@ def main():
         return 1
 
     print(f"[kiosk] ProInspect v{VERSION} -> {args.url}", flush=True)
-    Kiosk(args.url, windowed=args.windowed).show_all()
+    Kiosk(args.url, windowed=args.windowed, hide_cursor=args.hide_cursor).show_all()
     Gtk.main()
     return 0
 
