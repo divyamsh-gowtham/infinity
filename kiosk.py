@@ -124,6 +124,11 @@ class Kiosk(Gtk.Window):
         s.set_javascript_can_open_windows_automatically(False)
         s.set_enable_html5_database(True)
         s.set_enable_html5_local_storage(True)
+        # The HMI is loaded from file:// and fetches its own JSON from beside
+        # itself. A file:// origin is opaque, so without this every fetch fails
+        # CORS. Safe here: the only pages loaded are the ones we ship.
+        s.set_allow_file_access_from_file_urls(True)
+        s.set_allow_universal_access_from_file_urls(True)
 
     def _paint_background(self):
         """Match the page ground so no flash of a different colour precedes paint."""

@@ -1,0 +1,276 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>ProInspect &middot; Select recipe</title>
+<link rel="stylesheet" href="fonts.css">
+<link rel="stylesheet" href="app.css">
+<style>
+  /* Two panels: what is on the conveyor (left), how to inspect it (right). */
+  .work{
+    position:relative;z-index:1;flex:1;min-height:0;
+    display:grid;grid-template-columns:400px 1fr;gap:14px;padding:16px 24px;
+  }
+  .panel{
+    background:var(--card);border:1px solid var(--line);border-radius:var(--r);
+    box-shadow:var(--sh-1);display:flex;flex-direction:column;min-height:0;overflow:hidden;
+  }
+  .panel > h2{
+    flex:0 0 auto;padding:16px 20px;border-bottom:1px solid var(--line-soft);
+    font-family:var(--mono);font-size:10px;font-weight:500;letter-spacing:.17em;
+    text-transform:uppercase;color:var(--ink-dim);
+  }
+  .scroll{flex:1;min-height:0;overflow-y:auto}
+
+  /* ---------- product list ---------- */
+  .row-item{
+    display:grid;grid-template-columns:1fr auto;gap:12px;align-items:center;
+    padding:15px 20px;border-bottom:1px solid var(--line-soft);
+    transition:background .12s ease;
+  }
+  .row-item:hover{background:#F5F8FA}
+  .row-item.sel{background:#EDF4F8;box-shadow:inset 3px 0 0 var(--live)}
+  .row-item .nm{font-size:15px;font-weight:600;letter-spacing:-.2px}
+  .row-item .meta{
+    font-family:var(--mono);font-size:10.5px;color:var(--ink-dim);
+    margin-top:4px;letter-spacing:.04em;
+  }
+  .row-item .sub{font-size:11.5px;color:var(--ink-dim);margin-top:3px}
+  .count{
+    font-family:var(--mono);font-size:10px;color:var(--ink-dim);
+    background:var(--ground);border:1px solid var(--line-soft);
+    padding:4px 8px;border-radius:6px;white-space:nowrap;
+  }
+
+  /* ---------- recipe cards ---------- */
+  .recipes{padding:16px 18px;display:grid;gap:12px;align-content:start}
+  .rcp{
+    border:1px solid var(--line);border-radius:13px;padding:17px 19px;
+    background:linear-gradient(180deg,#fff,#FBFCFD);cursor:pointer;
+    transition:border-color .13s ease, background .13s ease;
+  }
+  .rcp:hover{border-color:#9FB9CB;background:#F7FAFC}
+  .rcp.sel{border-color:var(--live);background:#F2F8FB;box-shadow:inset 0 0 0 1px var(--live)}
+  .rcp .top{display:flex;align-items:flex-start;gap:12px}
+  .rcp .nm{font-size:16px;font-weight:600;letter-spacing:-.25px;flex:1}
+  .rcp .id{font-family:var(--mono);font-size:10.5px;color:var(--ink-dim)}
+  .pill{
+    font-family:var(--mono);font-size:9px;font-weight:500;letter-spacing:.13em;
+    text-transform:uppercase;padding:4px 8px;border-radius:6px;white-space:nowrap;
+  }
+  .pill.def{background:var(--ok-soft);color:var(--ok)}
+  /* The code as the printer lays it down - the operator matches this by eye. */
+  .sample{
+    margin-top:13px;padding:12px 14px;border-radius:9px;
+    background:#0F1E29;color:#CFE6F2;
+    font-family:var(--mono);font-size:14px;line-height:1.5;white-space:pre;
+    letter-spacing:.06em;overflow-x:auto;
+  }
+  .facts{
+    margin-top:13px;display:grid;grid-template-columns:repeat(4,1fr);gap:10px;
+    border-top:1px solid var(--line-soft);padding-top:12px;
+  }
+  .facts div dt{
+    font-family:var(--mono);font-size:8.5px;letter-spacing:.14em;
+    text-transform:uppercase;color:var(--ink-dim);
+  }
+  .facts div dd{
+    font-family:var(--mono);font-size:12.5px;margin-top:4px;
+    font-variant-numeric:tabular-nums;
+  }
+  .empty{
+    flex:1;display:grid;place-items:center;text-align:center;
+    color:var(--ink-dim);font-size:13.5px;padding:40px;
+  }
+
+  /* ---------- action bar ---------- */
+  .actionbar{
+    flex:0 0 auto;display:flex;align-items:center;gap:18px;
+    padding:13px 24px;background:var(--card);border-top:1px solid var(--line);
+    position:relative;z-index:2;
+  }
+  .summary{flex:1;min-width:0}
+  .summary .l{
+    font-family:var(--mono);font-size:9.5px;letter-spacing:.15em;
+    text-transform:uppercase;color:var(--ink-dim);
+  }
+  .summary .v{font-size:14px;font-weight:600;margin-top:3px;letter-spacing:-.2px}
+  .summary .v.none{color:var(--ink-dim);font-weight:400}
+</style>
+</head>
+<body>
+
+<div class="topbar">
+  <a class="backbtn" href="index.html">
+    <svg viewBox="0 0 24 24"><path d="M15 18l-6-6 6-6"/></svg>Home
+  </a>
+  <div class="rule"></div>
+  <div class="station">
+    <div class="t">Inspection Dashboard</div>
+    <div class="s">Select what is running on the conveyor</div>
+  </div>
+  <div class="spacer"></div>
+  <div class="brand">
+    <img class="logo" id="logo" src="logo-icon.png" alt="">
+    <div class="wm">Pro<span>Inspect</span></div>
+  </div>
+  <div class="rule"></div>
+  <div class="clock"><div class="hm" id="hm">--:--</div><div class="dt" id="dt">&mdash;</div></div>
+  <div class="iconbtn pwr" data-power tabindex="0" role="button" aria-label="Power">
+    <svg viewBox="0 0 24 24"><path d="M12 3v9"/><path d="M6.3 6.3a8 8 0 1 0 11.4 0"/></svg>
+  </div>
+</div>
+
+<div class="work">
+  <div class="panel">
+    <h2>Product on the line</h2>
+    <div class="scroll" id="prodList"></div>
+  </div>
+  <div class="panel">
+    <h2>Recipe</h2>
+    <div class="scroll" id="rcpPane">
+      <div class="empty">Select a product to see its recipes.</div>
+    </div>
+  </div>
+</div>
+
+<div class="actionbar">
+  <div class="summary">
+    <div class="l">Selected</div>
+    <div class="v none" id="sumText">Nothing selected</div>
+  </div>
+  <button class="btn" id="btnCancel">Cancel</button>
+  <button class="btn primary lg" id="btnLoad" disabled>Load recipe &amp; start</button>
+</div>
+
+<div class="botbar">
+  <span class="st warn"><span class="d"></span>Camera idle</span>
+  <span class="st off"><span class="d"></span>Dashboard offline</span>
+  <span class="unit" id="unit">&mdash;</span>
+  <span class="spacer"></span>
+  <span class="by">ProInspect Systems &middot; <span id="ver">v0.1.0</span></span>
+</div>
+
+<div class="sheet" id="sheet">
+  <div class="box">
+    <h3 id="sheetTitle">Inspection run</h3>
+    <p id="sheetBody">This screen is not built yet.</p>
+    <div class="k">Touch anywhere to go back</div>
+  </div>
+</div>
+
+<script src="app.js"></script>
+<script>
+(function(){
+  'use strict';
+  var products = [], selProd = null, selRcp = null;
+
+  function esc(s){
+    return String(s).replace(/[&<>"]/g, function(c){
+      return ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'})[c];
+    });
+  }
+
+  function renderProducts(){
+    var host = document.getElementById('prodList');
+    host.innerHTML = products.map(function(p){
+      return '<div class="row-item" tabindex="0" data-pid="'+esc(p.id)+'">' +
+        '<div><div class="nm">'+esc(p.name)+'</div>' +
+        '<div class="meta">'+esc(p.sku)+' &middot; '+esc(p.id)+'</div>' +
+        '<div class="sub">'+esc(p.substrate)+'</div></div>' +
+        '<span class="count">'+p.recipes.length+' recipe'+(p.recipes.length===1?'':'s')+'</span>' +
+      '</div>';
+    }).join('');
+    host.querySelectorAll('.row-item').forEach(function(el){
+      function pick(){ selectProduct(el.dataset.pid); }
+      el.addEventListener('click', pick);
+      el.addEventListener('keydown', function(e){
+        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); pick(); }
+      });
+    });
+  }
+
+  function selectProduct(pid){
+    selProd = products.filter(function(p){ return p.id === pid; })[0] || null;
+    // Pre-pick the recipe marked default: at a changeover that is nearly always
+    // the right one, and it saves the operator a decision.
+    selRcp = selProd ? (selProd.recipes.filter(function(r){ return r.default; })[0]
+                        || selProd.recipes[0] || null) : null;
+    document.querySelectorAll('.row-item').forEach(function(el){
+      el.classList.toggle('sel', el.dataset.pid === pid);
+    });
+    renderRecipes(); updateSummary();
+  }
+
+  function renderRecipes(){
+    var pane = document.getElementById('rcpPane');
+    if (!selProd){ pane.innerHTML = '<div class="empty">Select a product to see its recipes.</div>'; return; }
+    pane.innerHTML = '<div class="recipes">' + selProd.recipes.map(function(r){
+      return '<div class="rcp'+(selRcp && r.id===selRcp.id?' sel':'')+'" tabindex="0" data-rid="'+esc(r.id)+'">' +
+        '<div class="top"><div class="nm">'+esc(r.name)+'</div>' +
+        (r.default ? '<span class="pill def">Default</span>' : '') +
+        '<span class="id">'+esc(r.id)+'</span></div>' +
+        '<div class="sample">'+esc(r.sample)+'</div>' +
+        '<div class="facts">' +
+          fact('Printer', r.printer) +
+          fact('Char height', r.char_height_mm + ' mm') +
+          fact('Exposure', r.exposure_us + ' µs') +
+          fact('Min OCV', r.min_ocv_score.toFixed(2)) +
+        '</div></div>';
+    }).join('') + '</div>';
+    pane.querySelectorAll('.rcp').forEach(function(el){
+      function pick(){
+        selRcp = selProd.recipes.filter(function(r){ return r.id === el.dataset.rid; })[0];
+        pane.querySelectorAll('.rcp').forEach(function(x){ x.classList.remove('sel'); });
+        el.classList.add('sel');
+        updateSummary();
+      }
+      el.addEventListener('click', pick);
+      el.addEventListener('keydown', function(e){
+        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); pick(); }
+      });
+    });
+  }
+  function fact(k,v){ return '<div><dt>'+esc(k)+'</dt><dd>'+esc(v)+'</dd></div>'; }
+
+  function updateSummary(){
+    var t = document.getElementById('sumText');
+    var b = document.getElementById('btnLoad');
+    if (selProd && selRcp){
+      t.textContent = selProd.name + '  —  ' + selRcp.name + '  (' + selRcp.id + ')';
+      t.classList.remove('none'); b.disabled = false;
+    } else {
+      t.textContent = 'Nothing selected'; t.classList.add('none'); b.disabled = true;
+    }
+  }
+
+  document.getElementById('btnCancel').addEventListener('click', function(){
+    location.href = 'index.html';
+  });
+  document.getElementById('btnLoad').addEventListener('click', function(){
+    if (!selProd || !selRcp) return;
+    // The run screen does not exist yet; say so rather than doing nothing.
+    document.getElementById('sheetTitle').textContent = 'Inspection run';
+    document.getElementById('sheetBody').textContent =
+      'Would start ' + selProd.name + ' with ' + selRcp.name + '. The run screen is not built yet.';
+    document.getElementById('sheet').classList.add('on');
+  });
+  document.getElementById('sheet').addEventListener('click', function(){
+    this.classList.remove('on');
+  });
+
+  fetch('data/products.json')
+    .then(function(r){ return r.json(); })
+    .then(function(d){
+      products = d.products || [];
+      renderProducts();
+      if (products.length) selectProduct(products[0].id);
+    })
+    .catch(function(e){
+      document.getElementById('prodList').innerHTML =
+        '<div class="empty">Could not load the product catalogue.<br>' + esc(e.message) + '</div>';
+    });
+})();
+</script>
+</body>
+</html>

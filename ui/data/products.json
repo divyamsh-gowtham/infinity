@@ -1,0 +1,107 @@
+{
+  "_note": "Placeholder catalogue. Replace when the job store exists; shape is what recipes.html expects.",
+  "products": [
+    {
+      "id": "PRD-2041",
+      "name": "Shampoo 200 ml",
+      "sku": "SHM-200-BLU",
+      "substrate": "HDPE bottle, gloss white",
+      "recipes": [
+        {
+          "id": "RCP-0118",
+          "name": "MFG + EXP, two line",
+          "printer": "CIJ dot-matrix",
+          "lines": 2,
+          "sample": "MFG 14SEP26\nEXP 13SEP28",
+          "pattern": "^(MFG|EXP) \\d{2}[A-Z]{3}\\d{2}$",
+          "char_height_mm": 2.4,
+          "exposure_us": 180,
+          "gain_db": 4.0,
+          "min_ocv_score": 0.82,
+          "last_run": "2026-09-21",
+          "default": true
+        },
+        {
+          "id": "RCP-0119",
+          "name": "Batch code only",
+          "printer": "CIJ dot-matrix",
+          "lines": 1,
+          "sample": "LOT 4471A",
+          "pattern": "^LOT \\d{4}[A-Z]$",
+          "char_height_mm": 2.4,
+          "exposure_us": 180,
+          "gain_db": 4.0,
+          "min_ocv_score": 0.8,
+          "last_run": "2026-08-30",
+          "default": false
+        }
+      ]
+    },
+    {
+      "id": "PRD-2088",
+      "name": "Biscuit pack 120 g",
+      "sku": "BIS-120-FOIL",
+      "substrate": "Metallised film, reflective",
+      "recipes": [
+        {
+          "id": "RCP-0204",
+          "name": "EXP + batch, high contrast",
+          "printer": "Thermal transfer",
+          "lines": 2,
+          "sample": "EXP 30NOV26\nB 22A-07",
+          "pattern": "^(EXP \\d{2}[A-Z]{3}\\d{2}|B \\d{2}[A-Z]-\\d{2})$",
+          "char_height_mm": 3.0,
+          "exposure_us": 120,
+          "gain_db": 6.0,
+          "min_ocv_score": 0.86,
+          "last_run": "2026-09-22",
+          "default": true
+        }
+      ]
+    },
+    {
+      "id": "PRD-2150",
+      "name": "Sauce bottle 500 ml",
+      "sku": "SAU-500-GLS",
+      "substrate": "Glass, clear",
+      "recipes": [
+        {
+          "id": "RCP-0311",
+          "name": "Best before, single line",
+          "printer": "Laser etch",
+          "lines": 1,
+          "sample": "BB 05MAR27",
+          "pattern": "^BB \\d{2}[A-Z]{3}\\d{2}$",
+          "char_height_mm": 2.0,
+          "exposure_us": 240,
+          "gain_db": 8.0,
+          "min_ocv_score": 0.78,
+          "last_run": "2026-09-19",
+          "default": true
+        }
+      ]
+    },
+    {
+      "id": "PRD-2210",
+      "name": "Tablet blister 10s",
+      "sku": "PHR-010-ALU",
+      "substrate": "Aluminium foil, matte",
+      "recipes": [
+        {
+          "id": "RCP-0402",
+          "name": "Batch + expiry, pharma",
+          "printer": "CIJ dot-matrix",
+          "lines": 2,
+          "sample": "B.NO 7741\nEXP 08/28",
+          "pattern": "^(B\\.NO \\d{4}|EXP \\d{2}/\\d{2})$",
+          "char_height_mm": 1.6,
+          "exposure_us": 300,
+          "gain_db": 9.0,
+          "min_ocv_score": 0.9,
+          "last_run": "2026-09-23",
+          "default": true
+        }
+      ]
+    }
+  ]
+}
