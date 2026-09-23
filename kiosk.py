@@ -8,13 +8,19 @@ needs no browser install and none of Chromium's memory footprint.
 
 The UI is HTML so the same pages can later be served to the LAN dashboard.
 
+The page cannot touch the system on its own, so it posts messages to this host
+over a WebKit script-message channel and the host runs them against a fixed
+allowlist. Nothing outside ACTIONS can be invoked from the page.
+
     proinspect/kiosk.py [--url URL] [--windowed] [--hide-cursor]
 """
 
 import argparse
+import json
 import os
 import pathlib
 import socket
+import subprocess
 import sys
 
 import gi
@@ -22,7 +28,7 @@ import gi
 gi.require_version("Gtk", "3.0")
 gi.require_version("WebKit2", "4.0")
 gi.require_version("Gdk", "3.0")
-from gi.repository import Gdk, Gio, GLib, Gtk, WebKit2  # noqa: E402
+from gi.repository import Gdk, GLib, Gtk, WebKit2  # noqa: E402
 
 HERE = pathlib.Path(__file__).resolve().parent
 DEFAULT_PAGE = HERE / "ui" / "index.html"
@@ -31,6 +37,44 @@ VERSION = (HERE / "VERSION").read_text().strip() if (HERE / "VERSION").exists() 
 # A blank screen on a factory floor is indistinguishable from a dead machine,
 # so a page that dies gets reloaded rather than left black.
 RELOAD_DELAY_SECONDS = 3
+
+SYSTEMCTL = "/usr/bin/systemctl"
+
+# The complete set of system actions the HMI may request. The page sends a key;
+# it never sends a command. Anything not in here is logged and dropped.
+#
+# polkit grants these three to an active local seat session, which the kiosk is
+# (Seat=seat0, Active=yes, Remote=no), so no sudo rule or polkit override is
+# needed. Verified with pkcheck against the kiosk's own pid.
+ACTIONS = {
+    "sleep":    [SYSTEMCTL, "suspend"],
+    "reboot":   [SYSTEMCTL, "reboot"],
+    "shutdown": [SYSTEMCTL, "poweroff"],
+}
+
+# "restart the application" is deliberately NOT a systemctl call: managing units
+# needs an interactive polkit auth the panel can't give. The unit is
+# Restart=always, so exiting is all it takes - systemd brings the HMI straight
+# back. Same outcome, no privileges.
+
+
+def run_privileged(argv):
+    """
+    Run a power action.
+
+    An active seat session is often allowed these by polkit directly, so try
+    unprivileged first and only fall back to the sudoers allowlist. Returns
+    (ok, detail) rather than raising: a failed shutdown must not kill the HMI.
+    """
+    for attempt in (argv, ["sudo", "-n"] + argv):
+        try:
+            p = subprocess.run(attempt, capture_output=True, text=True, timeout=20)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return False, f"{attempt[0]}: {exc}"
+        if p.returncode == 0:
+            return True, " ".join(attempt)
+        last = (p.stderr or p.stdout or "").strip()
+    return False, last or "command failed"
 
 
 class Kiosk(Gtk.Window):
@@ -42,7 +86,16 @@ class Kiosk(Gtk.Window):
         self.connect("destroy", Gtk.main_quit)
         self.connect("key-press-event", self._on_key)
 
-        self.webview = WebKit2.WebView()
+        # Channel the page uses to reach the host: window.webkit.messageHandlers.proinspect
+        #
+        # Held on self deliberately. The WebView keeps the manager alive on the C
+        # side, but the Python wrapper carrying this signal connection does not,
+        # so a local would be collected and messages would silently stop arriving.
+        self.ucm = WebKit2.UserContentManager()
+        self.ucm.register_script_message_handler("proinspect")
+        self.ucm.connect("script-message-received::proinspect", self._on_message)
+
+        self.webview = WebKit2.WebView.new_with_user_content_manager(self.ucm)
         self._configure_webview()
         self.add(self.webview)
 
@@ -59,6 +112,7 @@ class Kiosk(Gtk.Window):
         self._paint_background()
         self.webview.load_uri(self.url)
 
+    # ---------------------------------------------------------------- webview
     def _configure_webview(self):
         s = self.webview.get_settings()
         s.set_enable_developer_extras(False)
@@ -74,9 +128,64 @@ class Kiosk(Gtk.Window):
     def _paint_background(self):
         """Match the page ground so no flash of a different colour precedes paint."""
         rgba = Gdk.RGBA()
-        rgba.parse("#F2F5F7")
+        rgba.parse("#EDF1F4")
         self.webview.set_background_color(rgba)
 
+    def _js(self, script):
+        if hasattr(self.webview, "evaluate_javascript"):
+            self.webview.evaluate_javascript(script, -1, None, None, None, None, None)
+        else:
+            self.webview.run_javascript(script, None, None, None)
+
+    # ---------------------------------------------------------------- bridge
+    def _on_message(self, _ucm, result):
+        try:
+            raw = result.get_js_value().to_string()
+            msg = json.loads(raw)
+        except Exception as exc:                      # malformed page payload
+            print(f"[kiosk] bad message: {exc}", file=sys.stderr)
+            return
+
+        action = msg.get("action")
+        if action == "idle":
+            self._go_idle()
+            return
+        if action == "restart":
+            print("[kiosk] restarting application (systemd will respawn)", flush=True)
+            GLib.timeout_add(150, lambda: (Gtk.main_quit(), False)[1])
+            return
+        if action not in ACTIONS:
+            print(f"[kiosk] rejected unknown action: {action!r}", file=sys.stderr)
+            self._report(action, False, "not permitted")
+            return
+
+        print(f"[kiosk] action: {action}", flush=True)
+        ok, detail = run_privileged(ACTIONS[action])
+        if ok:
+            print(f"[kiosk] {action} via {detail}", flush=True)
+        else:
+            print(f"[kiosk] {action} FAILED: {detail}", file=sys.stderr)
+            self._report(action, False, detail)
+
+    def _report(self, action, ok, detail):
+        """Tell the page an action didn't take, so it stops saying 'shutting down'."""
+        payload = json.dumps({"action": action, "ok": ok, "detail": detail})
+        self._js(f"window.onHostResult && window.onHostResult({payload});")
+
+    def _go_idle(self):
+        """
+        Standby: blank the panel via DPMS. Any key or mouse movement wakes it.
+        Needs no privileges, and leaves the inspection service running.
+        """
+        try:
+            subprocess.run(["xset", "dpms", "force", "off"], timeout=5,
+                           capture_output=True)
+            print("[kiosk] display blanked (idle)", flush=True)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            print(f"[kiosk] idle failed: {exc}", file=sys.stderr)
+            self._report("idle", False, str(exc))
+
+    # ------------------------------------------------------------------ load
     def _on_load_changed(self, _webview, event):
         if event == WebKit2.LoadEvent.FINISHED:
             unit = socket.gethostname()
@@ -84,12 +193,7 @@ class Kiosk(Gtk.Window):
                   f"window.setVersion && window.setVersion({VERSION!r});")
             if self.hide_cursor:
                 js += "document.documentElement.classList.add('nocursor');"
-            # evaluate_javascript arrived in WebKit 2.40; keep the old call as a
-            # fallback so this runs on older JetPack images too.
-            if hasattr(self.webview, "evaluate_javascript"):
-                self.webview.evaluate_javascript(js, -1, None, None, None, None, None)
-            else:
-                self.webview.run_javascript(js, None, None, None)
+            self._js(js)
             # Only blank the pointer when asked. A touchscreen-only panel wants it
             # gone; anything driven by a mouse needs to see where it is pointing.
             if self.hide_cursor:
