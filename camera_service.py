@@ -38,10 +38,12 @@ TARGET_FPS = 6
 SENSOR_FPS = 8                  # ask the sensor for roughly what we consume
 JPEG_QUALITY = 78
 
-_state = {"jpg": None, "seq": 0, "online": False, "fps": 0.0, "error": "starting"}
+_state = {"jpg": None, "seq": 0, "online": False, "fps": 0.0,
+          "error": "starting", "stamp": 0.0}
 _lock = threading.Condition()
 # Temporally smoothed levels and white balance, so the picture does not flicker.
 _lo = _hi = _wb = None
+_proc = None                    # current v4l2-ctl child, for the watchdog
 
 
 def _offline_frame(msg):
@@ -63,6 +65,7 @@ def _publish(jpg, online, error="", fps=0.0):
         _state["online"] = online
         _state["error"] = error
         _state["fps"] = fps
+        _state["stamp"] = time.time()
         _lock.notify_all()
 
 
@@ -135,6 +138,28 @@ def _process(raw16):
     return np.clip(out, 0, 255).astype(np.uint8)
 
 
+def watchdog():
+    """
+    Restart capture if frames stop arriving.
+
+    A blocking read on the child's stdout cannot be interrupted from here, so
+    the child is killed instead: that ends the read, the capture loop falls
+    through its error path and reopens the device. An inspection station has to
+    recover on its own rather than sit on a frozen picture.
+    """
+    while True:
+        time.sleep(2.0)
+        with _lock:
+            streaming = _state["online"]
+            age = time.time() - (_state["stamp"] or 0)
+        if streaming and age > 6.0 and _proc is not None:
+            print("[camera] no frame for %.0fs - restarting capture" % age, flush=True)
+            try:
+                _proc.kill()
+            except Exception:
+                pass
+
+
 def capture_loop():
     min_dt = 1.0 / TARGET_FPS
     while True:
@@ -149,12 +174,28 @@ def capture_loop():
         subprocess.run(["v4l2-ctl", "-d", DEV, "-c", "frame_rate=%d" % SENSOR_FPS],
                        capture_output=True)
 
+        global _proc
         proc = subprocess.Popen(
             ["v4l2-ctl", "-d", DEV,
              "--set-fmt-video=width=%d,height=%d,pixelformat=BA10" % (W, H),
              "--stream-mmap", "--stream-to=-"],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
         )
+        _proc = proc
+        # v4l2-ctl emits a progress byte per frame on stderr. An undrained pipe
+        # fills in seconds at sensor rate, blocks its writes, and silently stops
+        # the video stream - so stderr MUST be consumed continuously.
+        tail = []
+        def _drain(pipe, sink):
+            try:
+                for line in iter(pipe.readline, b""):
+                    t = line.decode(errors="replace").strip()
+                    if t and not set(t) <= set("<>"):    # ignore progress marks
+                        sink.append(t)
+                        del sink[:-5]
+            except Exception:
+                pass
+        threading.Thread(target=_drain, args=(proc.stderr, tail), daemon=True).start()
         last_proc, last_tick, count = 0.0, time.time(), 0
         got_any = False
         try:
@@ -179,15 +220,13 @@ def capture_loop():
                     last_tick, count = now, 0
                 _publish(jpg.tobytes(), True, "", fps)
         finally:
-            err = ""
             try:
                 proc.kill()
-                err = (proc.stderr.read() or b"").decode(errors="replace").strip()
             except Exception:
                 pass
+            err = tail[-1] if tail else ""
             if not got_any:
-                _publish(_offline_frame(err.splitlines()[0] if err else "no frames"),
-                         False, err or "no frames")
+                _publish(_offline_frame(err or "no frames"), False, err or "no frames")
         time.sleep(1.5)                                 # hiccup -> reopen
 
 
@@ -214,9 +253,17 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/status":
             with _lock:
-                body = json.dumps({"online": _state["online"],
-                                   "fps": round(_state["fps"], 1),
-                                   "error": _state["error"]}).encode()
+                age = time.time() - (_state["stamp"] or 0)
+                # A panel showing LIVE over a frozen image is worse than one
+                # that admits it has stalled.
+                stale = _state["online"] and age > 3.0
+                body = json.dumps({
+                    "online": _state["online"] and not stale,
+                    "fps": 0.0 if stale else round(_state["fps"], 1),
+                    "age": round(age, 1),
+                    "error": "stalled - no frame for %.0fs" % age if stale
+                             else _state["error"],
+                }).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
@@ -268,6 +315,7 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     threading.Thread(target=capture_loop, daemon=True).start()
+    threading.Thread(target=watchdog, daemon=True).start()
     srv = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
     srv.daemon_threads = True
     print("[camera] serving on http://0.0.0.0:%d/" % PORT, flush=True)
