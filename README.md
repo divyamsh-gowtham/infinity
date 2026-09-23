@@ -1,0 +1,81 @@
+# ProInspect
+
+Inline code inspection appliance. Runs on a Jetson Orin Nano with an Arducam
+AR0234 global-shutter camera, reads date/lot codes off packaging, verifies
+print quality, and shows the result on an attached panel.
+
+Current state: **kiosk shell only**. The HMI boots and renders; no inspection
+logic is wired in yet.
+
+## Layout
+
+```
+proinspect/
+├── kiosk.py                    fullscreen WebKit host for the HMI
+├── ui/index.html               the HMI page
+├── branding/                   boot splash theme + generated logo assets
+├── scripts/xinitrc             X session (no window manager, no desktop)
+├── systemd/proinspect.service  autostart unit
+└── VERSION
+```
+
+## How the appliance boots
+
+1. UEFI → extlinux, `DEFAULT JetsonIO` (3 s menu timeout)
+2. Kernel boots `quiet loglevel=0`, with **no console on the display** — no OS
+   text ever reaches the panel
+3. Plymouth shows the ProInspect splash once the rootfs mounts
+4. `proinspect.service` starts on `graphical.target`, takes tty1, and runs
+   `xinit → scripts/xinitrc → kiosk.py`
+5. The kiosk opens fullscreen and undecorated. There is no window manager,
+   no desktop, and no display manager.
+
+GDM is disabled (`display-manager.service` removed). **xrdp is untouched** and
+still works for remote desktop — it spawns its own Xorg independent of GDM.
+
+## Operating it
+
+```bash
+sudo systemctl status proinspect       # is the HMI up
+sudo systemctl restart proinspect      # reload after a UI change
+journalctl -u proinspect -f            # logs, incl. browser console output
+```
+
+Develop the UI without disturbing the running panel:
+
+```bash
+DISPLAY=:0 python3 kiosk.py --windowed            # windowed, on the panel's X
+DISPLAY=:0 python3 kiosk.py --url http://…        # point at a served page
+```
+
+`Ctrl+Shift+Q` is the deliberate service exit — systemd restarts it within 3 s.
+
+## Recovery
+
+If the panel stays black after a change, SSH still works. The boot menu offers:
+
+- **JetsonIO** — the appliance entry (default)
+- **stock** — stock kernel, verbose console, `/boot/Image.backup`
+
+To get the normal Ubuntu desktop back:
+
+```bash
+sudo systemctl disable --now proinspect
+sudo systemctl enable --now gdm
+```
+
+## Design notes
+
+**WebKit, not Chromium.** `libwebkit2gtk-4.0` and PyGObject already ship on the
+JetPack image, so the HMI needs no browser install and avoids Chromium's memory
+footprint — which matters on a board with 7.4 GB shared between CPU and GPU.
+The UI being HTML means the same pages can later serve the LAN dashboard.
+
+**The initrd is deliberately not regenerated.** `/boot/initrd` is NVIDIA-built
+and *both* boot entries reference it, so a bad regeneration would leave nothing
+bootable. The splash theme applies from rootfs mount onward instead.
+
+**The screen never blanks.** `xinitrc` disables DPMS and the screensaver; a
+blank panel on a factory floor is indistinguishable from a dead machine. For the
+same reason `kiosk.py` reloads the page if the web process dies, and systemd
+restarts the unit if the process exits.
