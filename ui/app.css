@@ -111,14 +111,16 @@ html.nocursor, html.nocursor *{cursor:none!important}
 }
 .st{display:inline-flex;align-items:center;gap:8px;font-weight:500;color:var(--ink-2)}
 .st .d{width:7px;height:7px;border-radius:50%;background:var(--ink-dim);flex:0 0 auto}
-.st.ok .d{background:var(--ok);animation:blip 2.6s infinite}
+.st.ok .d{background:var(--ok)}
 .st.warn .d{background:var(--warn)}
 .st.off .d{background:#9FB0BC}
-@keyframes blip{
-  0%{box-shadow:0 0 0 0 rgba(19,122,78,.45)}
-  70%{box-shadow:0 0 0 8px rgba(19,122,78,0)}
-  100%{box-shadow:0 0 0 0 rgba(19,122,78,0)}
-}
+/* Opacity only. Animating box-shadow spread here cost ~70% of a core:
+   it repaints an expanding blurred area every frame, and this board has no
+   GPU acceleration. */
+/* No status-dot animation on purpose. Animating box-shadow spread cost ~70%
+   of a core here and even a plain opacity pulse cost ~16%: with no GPU every
+   frame is a CPU repaint, forever. Liveness is carried by the fps readout and
+   by the feed itself. */
 .unit{font-family:var(--mono);font-size:11px;color:var(--ink-dim);letter-spacing:.04em}
 .by{font-family:var(--mono);font-size:10px;letter-spacing:.08em;color:var(--ink-dim)}
 

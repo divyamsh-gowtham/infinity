@@ -28,9 +28,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 DEV = "/dev/video0"
 W, H = 1920, 1200
 FRAME_BYTES = W * H * 2
-OUT_W, OUT_H = 960, 600
+OUT_W, OUT_H = W // 2, H // 2      # plane extraction halves both axes
 PORT = 8080
-TARGET_FPS = 12                 # processing budget; extra frames are drained
+# An operator lining a pack up against the ROI does not need a high frame rate,
+# and every frame costs twice: once here to convert, once in WebKit to decode
+# and paint in software. 6 fps measured about half the CPU of 12 for no
+# practical loss on the panel.
+TARGET_FPS = 6
+SENSOR_FPS = 8                  # ask the sensor for roughly what we consume
 JPEG_QUALITY = 78
 
 _state = {"jpg": None, "seq": 0, "online": False, "fps": 0.0, "error": "starting"}
@@ -61,55 +66,73 @@ def _publish(jpg, online, error="", fps=0.0):
         _lock.notify_all()
 
 
-def _read_exact(stream, n):
-    """Pipes return short reads; keep pulling until a whole frame is present."""
-    buf = bytearray()
-    while len(buf) < n:
-        chunk = stream.read(n - len(buf))
-        if not chunk:
-            return None
-        buf += chunk
-    return buf
+# One reusable frame buffer. Growing a bytearray per frame and then copying it
+# to bytes moved ~175 MB/s through Python at sensor rate, which cost most of a
+# core on its own - and it was paid even for frames we then skipped.
+_frame = bytearray(FRAME_BYTES)
+_frame_mv = memoryview(_frame)
+
+
+def _read_frame(stream):
+    """Fill the shared buffer with exactly one frame. False at end of stream."""
+    got = 0
+    while got < FRAME_BYTES:
+        n = stream.readinto(_frame_mv[got:])
+        if not n:
+            return False
+        got += n
+    return True
 
 
 def _process(raw16):
-    """10-bit left-aligned Bayer -> white-balanced 8-bit BGR."""
-    global _lo, _hi, _wb
-    r10 = raw16 >> 6                                   # true 10-bit, 0..1023
+    """
+    10-bit left-aligned Bayer -> white-balanced 8-bit BGR at OUT_W x OUT_H.
 
-    small = r10[::8, ::8]
-    lo, hi = np.percentile(small, [1.0, 99.0])
+    Half-resolution demosaic by plane extraction. A GRBG 2x2 block already
+    holds one R, one B and two G samples, so a 1920x1200 frame collapses
+    straight to the 960x600 we serve with no interpolation and no
+    full-resolution intermediate. Debayering at full size and then resizing
+    costs several times more for a preview nobody views at 1:1.
+    """
+    global _lo, _hi, _wb
+
+    # Slice first, shift after: a quarter as many pixels get the >>6.
+    g1 = (raw16[0::2, 0::2] >> 6).astype(np.float32)   # row0: G R
+    r  = (raw16[0::2, 1::2] >> 6).astype(np.float32)
+    b  = (raw16[1::2, 0::2] >> 6).astype(np.float32)   # row1: B G
+    g2 = (raw16[1::2, 1::2] >> 6).astype(np.float32)
+    g  = (g1 + g2) * 0.5
+
+    # Auto levels off a subsample of green, which carries most of the luminance.
+    lo, hi = np.percentile(g[::4, ::4], [1.0, 99.0])
     if hi - lo < 1:
         hi = lo + 1
     _lo = lo if _lo is None else 0.9 * _lo + 0.1 * lo
     _hi = hi if _hi is None else 0.9 * _hi + 0.1 * hi
-
     alpha = 255.0 / (_hi - _lo)
-    mono8 = cv2.convertScaleAbs(r10, alpha=alpha, beta=-_lo * alpha)
 
-    bgr = cv2.cvtColor(mono8, cv2.COLOR_BayerGR2BGR)   # BA10 == SGRBG -> GRBG
-    bgr = cv2.resize(bgr, (OUT_W, OUT_H), interpolation=cv2.INTER_AREA)
+    bgr = np.dstack((b, g, r))
+    bgr = np.clip((bgr - _lo) * alpha, 0, 255)
 
-    # Gray-world white balance. Raw Bayer skews green (twice the photosites),
-    # but clipped pixels must be excluded from the estimate: once a channel
-    # saturates it no longer reports scene colour, and including it drags the
-    # gains so highlights come out tinted.
-    flat = bgr.reshape(-1, 3)
-    usable = flat[flat.max(1) < 245]
-    if usable.shape[0] < 500:                          # almost everything clipped
-        usable = flat
+    # Gray-world white balance, estimated from a subsample and ignoring clipped
+    # pixels: once a channel saturates it stops reporting scene colour, and
+    # including it drags the gains so highlights come out tinted.
+    sub = bgr[::4, ::4].reshape(-1, 3)
+    usable = sub[sub.max(1) < 245]
+    if usable.shape[0] < 200:                          # almost everything clipped
+        usable = sub
     means = usable.mean(0) + 1e-6
     gains = means.mean() / means
     _wb = gains if _wb is None else 0.9 * _wb + 0.1 * gains
 
-    out = np.clip(bgr.astype(np.float32) * _wb, 0, 255)
-    # Near the top of the range, fade toward neutral. Gains applied to an
-    # already-clipped pixel can only invent colour, which is what turned blown
+    top = bgr.max(2, keepdims=True)
+    out = bgr * _wb
+    # Fade toward neutral near the top of the range: a gain applied to an
+    # already-clipped pixel can only invent colour, which turned blown
     # highlights pink.
-    top = bgr.max(2, keepdims=True).astype(np.float32)
-    t = np.clip((top - 230.0) / 25.0, 0, 1)
+    t = np.clip((top - 230.0) * (1.0 / 25.0), 0, 1)
     out = out * (1 - t) + out.mean(2, keepdims=True) * t
-    return out.astype(np.uint8)
+    return np.clip(out, 0, 255).astype(np.uint8)
 
 
 def capture_loop():
@@ -121,6 +144,11 @@ def capture_loop():
             time.sleep(2.0)
             continue
 
+        # Capturing 38 fps to use 6 wastes CSI bandwidth and a memcpy per frame.
+        # Ask the sensor for close to what we actually consume.
+        subprocess.run(["v4l2-ctl", "-d", DEV, "-c", "frame_rate=%d" % SENSOR_FPS],
+                       capture_output=True)
+
         proc = subprocess.Popen(
             ["v4l2-ctl", "-d", DEV,
              "--set-fmt-video=width=%d,height=%d,pixelformat=BA10" % (W, H),
@@ -131,8 +159,7 @@ def capture_loop():
         got_any = False
         try:
             while True:
-                buf = _read_exact(proc.stdout, FRAME_BYTES)
-                if buf is None:
+                if not _read_frame(proc.stdout):
                     break
                 got_any = True
                 now = time.time()
@@ -140,7 +167,8 @@ def capture_loop():
                     continue                            # drained, but skipped
                 last_proc = now
 
-                raw = np.frombuffer(bytes(buf), dtype=np.uint16).reshape(H, W)
+                # Shares the buffer; processing finishes before the next read.
+                raw = np.frombuffer(_frame, dtype=np.uint16).reshape(H, W)
                 ok, jpg = cv2.imencode(".jpg", _process(raw),
                                        [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY])
                 if not ok:

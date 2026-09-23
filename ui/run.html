@@ -29,7 +29,7 @@
   }
   .campill .d{width:6px;height:6px;border-radius:50%;background:#9FB0BC}
   .campill.live{color:var(--ok);border-color:#BFE0CE;background:var(--ok-soft)}
-  .campill.live .d{background:var(--ok);animation:blip 2.6s infinite}
+  .campill.live .d{background:var(--ok)}
   .campill.down{color:var(--fail);border-color:#E9C6C2;background:var(--fail-soft)}
   .campill.down .d{background:var(--fail)}
 
@@ -205,8 +205,20 @@
     return m ? decodeURIComponent(m[1]) : null;
   }
 
-  // Cache-bust so a reload does not re-attach to a stale multipart response.
-  document.getElementById('feed').src = CAM + '/stream.mjpg?t=' + Date.now();
+  // Snapshot polling rather than the MJPEG stream. Measured on this panel,
+  // WebKit burned a full core servicing a multipart/x-mixed-replace response
+  // and the cost did not fall when the frames were made smaller - it is the
+  // stream machinery, not decoding. Swapping one ordinary image per tick uses
+  // the well-optimised path and lets the page set its own rate.
+  var feed = document.getElementById('feed');
+  var FEED_MS = 200;                                   // ~5 fps on the panel
+  function nextFrame(){
+    var probe = new Image();
+    probe.onload  = function(){ feed.src = probe.src; setTimeout(nextFrame, FEED_MS); };
+    probe.onerror = function(){ setTimeout(nextFrame, 1000); };
+    probe.src = CAM + '/snapshot.jpg?t=' + Date.now();
+  }
+  nextFrame();
 
   // ---- camera health -----------------------------------------------------
   var pill = document.getElementById('campill'),
