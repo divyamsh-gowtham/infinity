@@ -86,3 +86,26 @@ bootable. The splash theme applies from rootfs mount onward instead.
 blank panel on a factory floor is indistinguishable from a dead machine. For the
 same reason `kiosk.py` reloads the page if the web process dies, and systemd
 restarts the unit if the process exits.
+
+## Camera service
+
+`camera_service.py` serves the AR0234 as MJPEG on `:8080` so the HMI can show a
+live view with a plain `<img>`; WebKit cannot open V4L2 itself, and the
+sensor's 10-bit Bayer is not something a browser understands.
+
+```
+http://127.0.0.1:8080/stream.mjpg    live MJPEG
+http://127.0.0.1:8080/snapshot.jpg   single frame
+http://127.0.0.1:8080/status         {"online":bool,"fps":float,"error":str}
+```
+
+Run by `proinspect-camera.service`. When the sensor is absent it does **not**
+fail: `/status` reports `online:false` and the stream serves a labelled
+placeholder, so the panel says "no camera signal" instead of showing a broken
+image. The HMI polls `/status` every 2s and reflects it in the top-right pill
+and the bottom bar.
+
+**If the feed says no signal:** the ribbon has come loose. Confirm with
+`i2cdetect -y -r 10` — an empty scan means the sensor is not answering
+electrically, and no amount of driver reloading will help. Contacts face the
+heatsink; power down before reseating.

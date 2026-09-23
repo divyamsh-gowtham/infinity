@@ -1,0 +1,253 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>ProInspect &middot; Inspection</title>
+<link rel="stylesheet" href="fonts.css">
+<link rel="stylesheet" href="app.css">
+<style>
+  .work{
+    position:relative;z-index:1;flex:1;min-height:0;
+    display:grid;grid-template-columns:1fr 340px;gap:14px;padding:14px 20px;
+  }
+  .panel{
+    background:var(--card);border:1px solid var(--line);border-radius:var(--r);
+    box-shadow:var(--sh-1);display:flex;flex-direction:column;min-height:0;overflow:hidden;
+  }
+  .phead{
+    flex:0 0 auto;display:flex;align-items:center;gap:12px;
+    padding:12px 16px;border-bottom:1px solid var(--line-soft);
+  }
+  .phead h2{
+    font-family:var(--mono);font-size:10px;font-weight:500;letter-spacing:.17em;
+    text-transform:uppercase;color:var(--ink-dim);flex:1;
+  }
+  .campill{
+    display:inline-flex;align-items:center;gap:7px;
+    font-family:var(--mono);font-size:9.5px;letter-spacing:.12em;text-transform:uppercase;
+    padding:4px 10px;border-radius:20px;border:1px solid var(--line);color:var(--ink-dim);
+  }
+  .campill .d{width:6px;height:6px;border-radius:50%;background:#9FB0BC}
+  .campill.live{color:var(--ok);border-color:#BFE0CE;background:var(--ok-soft)}
+  .campill.live .d{background:var(--ok);animation:blip 2.6s infinite}
+  .campill.down{color:var(--fail);border-color:#E9C6C2;background:var(--fail-soft)}
+  .campill.down .d{background:var(--fail)}
+
+  /* ---------- live view ---------- */
+  .stage{
+    flex:1;min-height:0;background:#0B1620;position:relative;
+    display:grid;place-items:center;overflow:hidden;
+  }
+  .stage img{max-width:100%;max-height:100%;display:block}
+  /* Where the code is expected to land. Static until a recipe carries a real
+     ROI; it is what the operator lines the pack up against. */
+  .roi{
+    position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);
+    width:46%;height:22%;border:2px dashed rgba(120,200,235,.75);
+    border-radius:4px;pointer-events:none;
+  }
+  .roi::after{
+    content:"EXPECTED CODE AREA";position:absolute;left:0;top:-20px;
+    font-family:var(--mono);font-size:9px;letter-spacing:.16em;
+    color:rgba(150,215,245,.9);
+  }
+  .corner{position:absolute;width:20px;height:20px;border:2px solid rgba(120,200,235,.95);pointer-events:none}
+  .c1{left:-2px;top:-2px;border-right:0;border-bottom:0}
+  .c2{right:-2px;top:-2px;border-left:0;border-bottom:0}
+  .c3{left:-2px;bottom:-2px;border-right:0;border-top:0}
+  .c4{right:-2px;bottom:-2px;border-left:0;border-top:0}
+
+  /* ---------- right column ---------- */
+  .side{display:grid;grid-template-rows:auto auto 1fr;gap:14px;min-height:0}
+  .job{padding:14px 16px}
+  .job .nm{font-size:15.5px;font-weight:600;letter-spacing:-.25px;line-height:1.2}
+  .job .rc{font-size:12.5px;color:var(--ink-dim);margin-top:4px}
+  .job .ids{
+    font-family:var(--mono);font-size:10px;color:var(--ink-dim);
+    margin-top:9px;letter-spacing:.04em;
+  }
+  .stats{display:grid;grid-template-columns:1fr 1fr;gap:1px;background:var(--line-soft)}
+  .stat{background:var(--card);padding:14px 16px}
+  .stat dt{
+    font-family:var(--mono);font-size:8.5px;letter-spacing:.15em;
+    text-transform:uppercase;color:var(--ink-dim);
+  }
+  .stat dd{
+    font-family:var(--mono);font-size:26px;font-weight:600;margin-top:5px;
+    font-variant-numeric:tabular-nums;letter-spacing:-1px;
+  }
+  .stat.pass dd{color:var(--ok)}
+  .stat.fail dd{color:var(--fail)}
+  .lastread{padding:14px 16px;display:flex;flex-direction:column;min-height:0}
+  .code{
+    margin-top:10px;padding:14px;border-radius:9px;background:#0F1E29;color:#CFE6F2;
+    font-family:var(--mono);font-size:15px;line-height:1.55;white-space:pre;
+    min-height:76px;display:flex;align-items:center;
+  }
+  .code.none{color:#5C7182;font-size:12.5px;font-style:normal}
+  .verdict{
+    margin-top:12px;padding:11px 14px;border-radius:9px;text-align:center;
+    font-family:var(--mono);font-size:11px;letter-spacing:.15em;text-transform:uppercase;
+    background:var(--ground);border:1px solid var(--line);color:var(--ink-dim);
+  }
+  .note{
+    margin-top:auto;padding-top:12px;font-size:11.5px;color:var(--ink-dim);line-height:1.5;
+  }
+
+  .actionbar{
+    flex:0 0 auto;display:flex;align-items:center;gap:18px;
+    padding:12px 20px;background:var(--card);border-top:1px solid var(--line);
+    position:relative;z-index:2;
+  }
+  .runstate{flex:1}
+  .runstate .l{
+    font-family:var(--mono);font-size:9.5px;letter-spacing:.15em;
+    text-transform:uppercase;color:var(--ink-dim);
+  }
+  .runstate .v{font-size:14px;font-weight:600;margin-top:3px}
+</style>
+</head>
+<body>
+
+<div class="topbar">
+  <a class="backbtn" href="products.html">
+    <svg viewBox="0 0 24 24"><path d="M15 18l-6-6 6-6"/></svg>Change job
+  </a>
+  <div class="rule"></div>
+  <div class="station">
+    <div class="t">Inspection</div>
+    <div class="s" id="subhead">Live view</div>
+  </div>
+  <div class="spacer"></div>
+  <div class="brand">
+    <img class="logo" id="logo" src="logo-icon.png" alt="">
+    <div class="wm">Pro<span>Inspect</span></div>
+  </div>
+  <div class="rule"></div>
+  <div class="clock"><div class="hm" id="hm">--:--</div><div class="dt" id="dt">&mdash;</div></div>
+  <div class="iconbtn pwr" data-power tabindex="0" role="button" aria-label="Power">
+    <svg viewBox="0 0 24 24"><path d="M12 3v9"/><path d="M6.3 6.3a8 8 0 1 0 11.4 0"/></svg>
+  </div>
+</div>
+
+<div class="work">
+  <div class="panel">
+    <div class="phead">
+      <h2>Live view</h2>
+      <span class="campill" id="campill"><span class="d"></span><span id="camtxt">Connecting</span></span>
+    </div>
+    <div class="stage">
+      <img id="feed" alt="Live camera view">
+      <div class="roi">
+        <span class="corner c1"></span><span class="corner c2"></span>
+        <span class="corner c3"></span><span class="corner c4"></span>
+      </div>
+    </div>
+  </div>
+
+  <div class="side">
+    <div class="panel job">
+      <div class="nm" id="jobName">&mdash;</div>
+      <div class="rc" id="jobRecipe">&mdash;</div>
+      <div class="ids" id="jobIds">&mdash;</div>
+    </div>
+
+    <div class="panel">
+      <dl class="stats">
+        <div class="stat"><dt>Inspected</dt><dd id="nTotal">0</dd></div>
+        <div class="stat"><dt>Yield</dt><dd id="nYield">&mdash;</dd></div>
+        <div class="stat pass"><dt>Pass</dt><dd id="nPass">0</dd></div>
+        <div class="stat fail"><dt>Fail</dt><dd id="nFail">0</dd></div>
+      </dl>
+    </div>
+
+    <div class="panel lastread">
+      <h2 style="font-family:var(--mono);font-size:10px;font-weight:500;letter-spacing:.17em;text-transform:uppercase;color:var(--ink-dim)">Last read</h2>
+      <div class="code none" id="lastCode">Waiting for the first pack&hellip;</div>
+      <div class="verdict" id="verdict">No result yet</div>
+      <div class="note">
+        The live view is real. Reading and verifying codes is not wired in yet,
+        so the counters stay at zero.
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="actionbar">
+  <div class="runstate">
+    <div class="l">Run state</div>
+    <div class="v" id="runState">Live view only &mdash; not inspecting</div>
+  </div>
+  <button class="btn" id="btnStop">Stop</button>
+</div>
+
+<div class="botbar">
+  <span class="st" id="botcam"><span class="d"></span><span id="botcamtxt">Camera</span></span>
+  <span class="st off"><span class="d"></span>Dashboard offline</span>
+  <span class="unit" id="unit">&mdash;</span>
+  <span class="spacer"></span>
+  <span class="by">ProInspect Systems &middot; <span id="ver">v0.1.0</span></span>
+</div>
+
+<script src="app.js"></script>
+<script>
+(function(){
+  'use strict';
+  var CAM = 'http://127.0.0.1:8080';
+
+  function esc(s){
+    return String(s).replace(/[&<>"]/g, function(c){
+      return ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'})[c];
+    });
+  }
+  function param(n){
+    var m = new RegExp('[?&]'+n+'=([^&]*)').exec(location.search);
+    return m ? decodeURIComponent(m[1]) : null;
+  }
+
+  // Cache-bust so a reload does not re-attach to a stale multipart response.
+  document.getElementById('feed').src = CAM + '/stream.mjpg?t=' + Date.now();
+
+  // ---- camera health -----------------------------------------------------
+  var pill = document.getElementById('campill'),
+      ptxt = document.getElementById('camtxt'),
+      bot  = document.getElementById('botcam'),
+      btxt = document.getElementById('botcamtxt');
+
+  function setCam(online, fps, err){
+    pill.classList.toggle('live', online);
+    pill.classList.toggle('down', !online);
+    ptxt.textContent = online ? ('Live · ' + fps.toFixed(0) + ' fps') : 'No signal';
+    bot.className = 'st ' + (online ? 'ok' : 'warn');
+    btxt.textContent = online ? 'Camera live' : ('Camera offline' + (err ? ' — ' + err : ''));
+  }
+  function poll(){
+    fetch(CAM + '/status', {cache:'no-store'})
+      .then(function(r){ return r.json(); })
+      .then(function(s){ setCam(!!s.online, s.fps || 0, s.error || ''); })
+      .catch(function(){ setCam(false, 0, 'service unreachable'); });
+  }
+  poll(); setInterval(poll, 2000);
+
+  // ---- job context -------------------------------------------------------
+  var wantP = param('product'), wantR = param('recipe');
+  fetch('data/products.json')
+    .then(function(r){ return r.json(); })
+    .then(function(d){
+      var p = (d.products||[]).filter(function(x){ return x.id === wantP; })[0];
+      if (!p) return;
+      var r = p.recipes.filter(function(x){ return x.id === wantR; })[0] || p.recipes[0];
+      document.getElementById('jobName').textContent   = p.name + ' · ' + p.pack;
+      document.getElementById('jobRecipe').textContent = r ? r.name : '—';
+      document.getElementById('jobIds').textContent    = p.id + (r ? '  ·  ' + r.id : '');
+      document.getElementById('subhead').textContent   = p.name + ' — live view';
+    })
+    .catch(function(){});
+
+  document.getElementById('btnStop').addEventListener('click', function(){
+    location.href = 'index.html';
+  });
+})();
+</script>
+</body>
+</html>

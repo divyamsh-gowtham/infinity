@@ -229,10 +229,8 @@
   });
   document.getElementById('btnLoad').addEventListener('click', function(){
     if (!selRcp) return;
-    // The run screen does not exist yet; say so rather than doing nothing.
-    document.getElementById('sheetBody').textContent =
-      'Would start ' + prod.name + ' with ' + selRcp.name + '. The run screen is not built yet.';
-    document.getElementById('sheet').classList.add('on');
+    location.href = 'run.html?product=' + encodeURIComponent(prod.id) +
+                    '&recipe='  + encodeURIComponent(selRcp.id);
   });
   document.getElementById('sheet').addEventListener('click', function(){
     this.classList.remove('on');
