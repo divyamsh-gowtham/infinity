@@ -31,6 +31,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # /dev/videoN numbering shuffles every time a camera is replugged, so devices
 # are resolved by stable identity instead.
+#
+# by-path is the primary index, not by-id: by-id only lists USB devices, so a
+# CSI camera on the Tegra capture interface is invisible there. by-path covers
+# both, and for USB it encodes the physical port, which is what an inspection
+# station wants anyway - camera 1 stays the one in port 1.
+BY_PATH = "/dev/v4l/by-path"
 BY_ID = "/dev/v4l/by-id"
 PORT = 8080
 
@@ -49,14 +55,22 @@ WATCHDOG_SECONDS = 6.0             # past this, its capture child is killed
 def list_cameras():
     """Every video node that really captures, in stable-name order."""
     found, seen = [], set()
+    # Friendly USB names, keyed by the node they resolve to.
+    usb_names = {}
     try:
-        names = sorted(os.listdir(BY_ID))
+        for n in os.listdir(BY_ID):
+            usb_names[os.path.realpath(os.path.join(BY_ID, n))] = n
+    except OSError:
+        pass
+    try:
+        names = sorted(os.listdir(BY_PATH))
     except OSError:
         names = []
-    nodes = [(n, os.path.realpath(os.path.join(BY_ID, n))) for n in names]
-    # Fall back to a raw scan if by-id is missing (older udev, odd drivers).
+    nodes = [(usb_names.get(os.path.realpath(os.path.join(BY_PATH, n)), n),
+              os.path.realpath(os.path.join(BY_PATH, n))) for n in names]
+    # Fall back to a raw scan if the by-path tree is missing entirely.
     if not nodes:
-        nodes = [("", "/dev/video%d" % i) for i in range(10)
+        nodes = [("", "/dev/video%d" % i) for i in range(16)
                  if os.path.exists("/dev/video%d" % i)]
     for name, node in nodes:
         if node in seen or not os.path.exists(node):
