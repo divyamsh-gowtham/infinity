@@ -175,28 +175,50 @@ class Camera(threading.Thread):
         g2 = (raw16[1::2, 1::2] >> 6).astype(np.float32)
         g = (g1 + g2) * 0.5
 
-        lo, hi = np.percentile(g[::4, ::4], [1.0, 99.0])
+        # This sensor ignores both the exposure and analogue_gain controls and
+        # runs its own AE, which clips a large part of the frame at 1023. The
+        # white point therefore has to come from the pixels that are NOT
+        # saturated - taking p99 of everything just returns 1023 and stretches
+        # the surviving range straight back into clipping.
+        sample = g[::4, ::4]
+        unsat = sample[sample < 1000]
+        if unsat.size < 100:
+            unsat = sample
+        lo = np.percentile(sample, 1.0)
+        hi = np.percentile(unsat, 98.0)
         if hi - lo < 1:
             hi = lo + 1
         self._lo = lo if self._lo is None else 0.9 * self._lo + 0.1 * lo
         self._hi = hi if self._hi is None else 0.9 * self._hi + 0.1 * hi
-        alpha = 255.0 / (self._hi - self._lo)
 
-        bgr = np.clip((np.dstack((b, g, r)) - self._lo) * alpha, 0, 255)
+        # Normalise to 0..1 and stay LINEAR until after white balance: gray-world
+        # assumes linear data, so applying gamma first skews the channel means
+        # and introduces a colour cast.
+        lin = np.clip((np.dstack((b, g, r)) - self._lo) / (self._hi - self._lo), 0, None)
 
-        # Gray-world white balance, ignoring clipped pixels: a saturated channel
-        # no longer reports scene colour and drags the gains, which tints
-        # highlights.
-        sub = bgr[::4, ::4].reshape(-1, 3)
-        usable = sub[sub.max(1) < 245]
+        # Gray-world white balance in linear space, ignoring clipped pixels: a
+        # saturated channel no longer reports scene colour and drags the gains,
+        # which tints highlights.
+        sub = lin[::4, ::4].reshape(-1, 3)
+        usable = sub[sub.max(1) < 0.96]
         if usable.shape[0] < 200:
             usable = sub
         means = usable.mean(0) + 1e-6
         gains = means.mean() / means
         self._wb = gains if self._wb is None else 0.9 * self._wb + 0.1 * gains
+        lin = lin * self._wb
 
-        top = bgr.max(2, keepdims=True)
-        out = bgr * self._wb
+        # Now tone-map: a soft shoulder above the knee so bright detail rolls
+        # off instead of flattening to a white blob, then a mild gamma to lift
+        # the midtones this sensor leaves dark.
+        knee = 0.85
+        hi_part = lin > knee
+        lin[hi_part] = knee + (1.0 - knee) * np.tanh((lin[hi_part] - knee) / (1.0 - knee))
+        out = np.power(np.clip(lin, 0, 1), 0.85) * 255.0
+
+        # Fade the very top toward neutral: gains applied to an already-clipped
+        # pixel can only invent colour.
+        top = out.max(2, keepdims=True)
         t = np.clip((top - 230.0) * (1.0 / 25.0), 0, 1)
         out = out * (1 - t) + out.mean(2, keepdims=True) * t
         return np.clip(out, 0, 255).astype(np.uint8)
@@ -407,10 +429,53 @@ def supervisor():
 
 
 # ---------------------------------------------------------------------- http
+# Browser landing page. Built from /cameras at load time so it shows however
+# many are attached rather than assuming a fixed number.
 PAGE = b"""<!doctype html><meta charset="utf-8"><title>ProInspect cameras</title>
-<style>body{margin:0;background:#0d1922;display:flex;flex-wrap:wrap;gap:8px;padding:8px}
-img{max-width:calc(50% - 8px);height:auto}</style>
-<img src="/stream.mjpg?cam=0"><img src="/stream.mjpg?cam=1">"""
+<style>
+ :root{color-scheme:dark}
+ body{margin:0;background:#0d1922;color:#cfe6f2;
+      font:14px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace}
+ h1{font-size:15px;font-weight:600;margin:14px 16px 4px;color:#8fb6cc}
+ .grid{display:grid;gap:10px;padding:10px;
+       grid-template-columns:repeat(auto-fit,minmax(420px,1fr))}
+ .cam{background:#0b1620;border:1px solid #1e2a33;border-radius:10px;overflow:hidden}
+ .cam img{width:100%;display:block;background:#08121a}
+ .bar{display:flex;gap:10px;align-items:center;padding:8px 12px;font-size:12px}
+ .d{width:8px;height:8px;border-radius:50%;background:#9fb0bc}
+ .up .d{background:#4fc08a} .down .d{background:#e2796e}
+ .n{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+ .m{color:#6f8698}
+</style>
+<h1>ProInspect &middot; camera feeds</h1>
+<div class="grid" id="g">loading&hellip;</div>
+<script>
+function render(cams){
+  var g = document.getElementById('g');
+  if (!cams.length){ g.textContent = 'No cameras detected.'; return; }
+  g.innerHTML = cams.map(function(c,i){
+    return '<div class="cam"><img src="/stream.mjpg?cam='+i+'" alt="">' +
+           '<div class="bar '+(c.online?'up':'down')+'" id="b'+i+'">' +
+           '<span class="d"></span><span class="n">'+c.name+'</span>' +
+           '<span class="m" id="m'+i+'"></span></div></div>';
+  }).join('');
+}
+var sig='';
+function poll(){
+  fetch('/cameras',{cache:'no-store'}).then(function(r){return r.json();}).then(function(cams){
+    var s = cams.map(function(c){return c.node;}).join(',');
+    if (s!==sig){ sig=s; render(cams); }
+    cams.forEach(function(c,i){
+      var b=document.getElementById('b'+i), m=document.getElementById('m'+i);
+      if(!b) return;
+      b.className='bar '+(c.online?'up':'down');
+      m.textContent = c.online ? (c.fps.toFixed(1)+' fps  '+c.node)
+                               : (c.error||'no signal');
+    });
+  }).catch(function(){});
+}
+poll(); setInterval(poll,2000);
+</script>"""
 
 
 class Handler(BaseHTTPRequestHandler):
