@@ -34,11 +34,28 @@
   .campill.down .d{background:var(--fail)}
 
   /* ---------- live view ---------- */
+  /* Two feeds side by side. The panel is 2.13:1, so a horizontal pair fits
+     without shrinking either one much. */
   .stage{
-    flex:1;min-height:0;background:#0B1620;position:relative;
-    display:grid;place-items:center;overflow:hidden;
+    flex:1;min-height:0;display:grid;gap:2px;
+    grid-template-columns:repeat(var(--feeds,2),1fr);background:var(--line);
   }
-  .stage img{max-width:100%;max-height:100%;display:block}
+  .feed{
+    position:relative;background:#0B1620;display:grid;place-items:center;
+    overflow:hidden;min-width:0;
+  }
+  .feed img{max-width:100%;max-height:100%;display:block}
+  .feed .tag{
+    position:absolute;left:10px;top:8px;display:flex;align-items:center;gap:7px;
+    font-family:var(--mono);font-size:9.5px;letter-spacing:.11em;
+    text-transform:uppercase;color:#CFE6F2;
+    background:rgba(11,22,32,.72);border:1px solid rgba(120,200,235,.3);
+    padding:4px 9px;border-radius:6px;max-width:calc(100% - 20px);
+    white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+  }
+  .feed .tag .d{width:6px;height:6px;border-radius:50%;background:#9FB0BC;flex:0 0 auto}
+  .feed .tag.live .d{background:var(--ok)}
+  .feed .tag.down .d{background:var(--fail)}
   /* Where the code is expected to land. Static until a recipe carries a real
      ROI; it is what the operator lines the pack up against. */
   .roi{
@@ -136,13 +153,7 @@
       <h2>Live view</h2>
       <span class="campill" id="campill"><span class="d"></span><span id="camtxt">Connecting</span></span>
     </div>
-    <div class="stage">
-      <img id="feed" alt="Live camera view">
-      <div class="roi">
-        <span class="corner c1"></span><span class="corner c2"></span>
-        <span class="corner c3"></span><span class="corner c4"></span>
-      </div>
-    </div>
+    <div class="stage" id="stage"></div>
   </div>
 
   <div class="side">
@@ -208,36 +219,81 @@
   // Snapshot polling rather than the MJPEG stream. Measured on this panel,
   // WebKit burned a full core servicing a multipart/x-mixed-replace response
   // and the cost did not fall when the frames were made smaller - it is the
-  // stream machinery, not decoding. Swapping one ordinary image per tick uses
-  // the well-optimised path and lets the page set its own rate.
-  var feed = document.getElementById('feed');
-  var FEED_MS = 200;                                   // ~5 fps on the panel
-  function nextFrame(){
-    var probe = new Image();
-    probe.onload  = function(){ feed.src = probe.src; setTimeout(nextFrame, FEED_MS); };
-    probe.onerror = function(){ setTimeout(nextFrame, 1000); };
-    probe.src = CAM + '/snapshot.jpg?t=' + Date.now();
+  // stream machinery, not decoding. One ordinary image per tick uses the
+  // well-optimised path and lets the page set its own rate.
+  var FEED_MS = 220;                                   // ~4.5 fps per camera
+  var stage = document.getElementById('stage');
+  var feeds = [];                                      // one entry per camera
+
+  function buildFeeds(cams){
+    stage.style.setProperty('--feeds', Math.max(cams.length, 1));
+    stage.innerHTML = cams.map(function(c, i){
+      // The ROI belongs to the camera actually doing the inspecting, which is
+      // the first one, so it is not drawn over every feed.
+      var roi = i === 0
+        ? '<div class="roi"><span class="corner c1"></span><span class="corner c2"></span>' +
+          '<span class="corner c3"></span><span class="corner c4"></span></div>'
+        : '';
+      return '<div class="feed">' +
+               '<img id="img' + i + '" alt="Camera ' + (i + 1) + '">' + roi +
+               '<span class="tag" id="tag' + i + '"><span class="d"></span>' +
+               '<span id="tagtxt' + i + '">' + esc(shortName(c.name)) + '</span></span>' +
+             '</div>';
+    }).join('') || '<div class="feed"><span class="tag">No camera detected</span></div>';
+
+    feeds.forEach(function(f){ f.stopped = true; });
+    feeds = cams.map(function(c, i){
+      var f = {i: i, el: document.getElementById('img' + i), stopped: false};
+      pump(f);
+      return f;
+    });
   }
-  nextFrame();
+
+  // Each feed polls independently, so a slow camera cannot stall the others.
+  function pump(f){
+    if (f.stopped) return;
+    var probe = new Image();
+    probe.onload  = function(){ f.el.src = probe.src; setTimeout(function(){ pump(f); }, FEED_MS); };
+    probe.onerror = function(){ setTimeout(function(){ pump(f); }, 1000); };
+    probe.src = CAM + '/snapshot.jpg?cam=' + f.i + '&t=' + Date.now();
+  }
+
+  function shortName(n){ return String(n || 'Camera').split(':')[0]; }
 
   // ---- camera health -----------------------------------------------------
-  var pill = document.getElementById('campill'),
+  var bot  = document.getElementById('botcam'),
+      btxt = document.getElementById('botcamtxt'),
+      pill = document.getElementById('campill'),
       ptxt = document.getElementById('camtxt'),
-      bot  = document.getElementById('botcam'),
-      btxt = document.getElementById('botcamtxt');
+      known = '';
 
-  function setCam(online, fps, err){
-    pill.classList.toggle('live', online);
-    pill.classList.toggle('down', !online);
-    ptxt.textContent = online ? ('Live · ' + fps.toFixed(0) + ' fps') : 'No signal';
-    bot.className = 'st ' + (online ? 'ok' : 'warn');
-    btxt.textContent = online ? 'Camera live' : ('Camera offline' + (err ? ' — ' + err : ''));
-  }
   function poll(){
-    fetch(CAM + '/status', {cache:'no-store'})
+    fetch(CAM + '/cameras', {cache:'no-store'})
       .then(function(r){ return r.json(); })
-      .then(function(s){ setCam(!!s.online, s.fps || 0, s.error || ''); })
-      .catch(function(){ setCam(false, 0, 'service unreachable'); });
+      .then(function(cams){
+        var sig = cams.map(function(c){ return c.node; }).join(',');
+        if (sig !== known){ known = sig; buildFeeds(cams); }
+
+        cams.forEach(function(c, i){
+          var t = document.getElementById('tag' + i);
+          var x = document.getElementById('tagtxt' + i);
+          if (!t) return;
+          t.className = 'tag ' + (c.online ? 'live' : 'down');
+          x.textContent = shortName(c.name) +
+            (c.online ? '  \u00B7 ' + (c.fps || 0).toFixed(0) + ' fps' : '  \u00B7 no signal');
+        });
+
+        var up = cams.filter(function(c){ return c.online; }).length;
+        pill.className = 'campill ' + (up ? 'live' : 'down');
+        ptxt.textContent = up ? (up + ' of ' + cams.length + ' live') : 'No signal';
+        bot.className = 'st ' + (up ? 'ok' : 'warn');
+        btxt.textContent = up ? (up + ' camera' + (up === 1 ? '' : 's') + ' live')
+                              : 'Cameras offline';
+      })
+      .catch(function(){
+        pill.className = 'campill down'; ptxt.textContent = 'No signal';
+        bot.className = 'st warn'; btxt.textContent = 'Camera service unreachable';
+      });
   }
   poll(); setInterval(poll, 2000);
 
