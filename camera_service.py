@@ -355,13 +355,17 @@ def resolve(key):
         return None
     if key in (None, ""):
         return cams[0]
-    try:
-        return cams[int(key)]
-    except (ValueError, IndexError):
-        pass
-    k = str(key).lower()
+    k = str(key).strip()
+    if k.isdigit():
+        # A numeric key is ONLY ever an index. Falling through to substring
+        # matching meant "1" matched a camera whose serial contained a 1, so
+        # asking for a camera that did not exist silently served a different
+        # one's frames - the worst possible failure on an inspection station.
+        i = int(k)
+        return cams[i] if 0 <= i < len(cams) else None
+    kl = k.lower()
     for c in cams:
-        if k in (c.cid + " " + c.name + " " + c.node).lower():
+        if kl in (c.cid + " " + c.name + " " + c.node).lower():
             return c
     return None
 
