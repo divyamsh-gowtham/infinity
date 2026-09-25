@@ -17,4 +17,5 @@ xsetroot -solid "#E8EDF1" 2>/dev/null
 # instead, truncated each start so it stays bounded on the SD card.
 LOG=/home/jark/proinspect/kiosk.log
 : > "$LOG"
-exec python3 /home/jark/proinspect/kiosk.py >> "$LOG" 2>&1
+# Touchscreen panel: no pointer to show.
+exec python3 /home/jark/proinspect/kiosk.py --hide-cursor >> "$LOG" 2>&1

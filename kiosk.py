@@ -82,7 +82,6 @@ class Kiosk(Gtk.Window):
         super().__init__(title="ProInspect")
         self.url = url
         self.hide_cursor = hide_cursor
-        self.set_default_size(1920, 1080)
         self.connect("destroy", Gtk.main_quit)
         self.connect("key-press-event", self._on_key)
 
@@ -106,13 +105,36 @@ class Kiosk(Gtk.Window):
 
         if not windowed:
             self.set_decorated(False)
-            self.fullscreen()
+            # There is no window manager in this session, so fullscreen() - which
+            # is a request to a WM - does nothing, and the window would keep its
+            # default size. Size it to the monitor explicitly instead. Getting
+            # this wrong silently clips the page against the screen edge.
+            self._fit_to_screen()
+            self.fullscreen()          # honoured if a WM ever is present
             self.set_keep_above(True)
 
         self._paint_background()
         self.webview.load_uri(self.url)
 
     # ---------------------------------------------------------------- webview
+    def _fit_to_screen(self):
+        """Match the window to the monitor, since no WM will do it for us."""
+        display = Gdk.Display.get_default()
+        if display is None:
+            return
+        mon = None
+        if hasattr(display, "get_primary_monitor"):
+            mon = display.get_primary_monitor()
+        if mon is None and display.get_n_monitors() > 0:
+            mon = display.get_monitor(0)
+        if mon is None:
+            return
+        g = mon.get_geometry()
+        print(f"[kiosk] monitor {g.width}x{g.height} at {g.x},{g.y}", flush=True)
+        self.set_default_size(g.width, g.height)
+        self.move(g.x, g.y)
+        self.resize(g.width, g.height)
+
     def _configure_webview(self):
         s = self.webview.get_settings()
         s.set_enable_developer_extras(False)

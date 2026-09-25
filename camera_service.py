@@ -26,9 +26,13 @@ import numpy as np
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 DEV = "/dev/video0"
-W, H = 1920, 1200
-FRAME_BYTES = W * H * 2
-OUT_W, OUT_H = W // 2, H // 2      # plane extraction halves both axes
+
+# The CSI Arducam and a UVC webcam both land on /dev/video0 depending on what
+# is plugged in, and they need completely different handling, so the source is
+# probed rather than assumed. Guessing wrong just yields "no signal".
+BAYER_W, BAYER_H = 1920, 1200      # AR0234 over CSI, 10-bit Bayer
+MJPEG_W, MJPEG_H = 1280, 720       # UVC webcam, already-compressed frames
+OUT_W, OUT_H = BAYER_W // 2, BAYER_H // 2
 PORT = 8080
 # An operator lining a pack up against the ROI does not need a high frame rate,
 # and every frame costs twice: once here to convert, once in WebKit to decode
@@ -67,24 +71,6 @@ def _publish(jpg, online, error="", fps=0.0):
         _state["fps"] = fps
         _state["stamp"] = time.time()
         _lock.notify_all()
-
-
-# One reusable frame buffer. Growing a bytearray per frame and then copying it
-# to bytes moved ~175 MB/s through Python at sensor rate, which cost most of a
-# core on its own - and it was paid even for frames we then skipped.
-_frame = bytearray(FRAME_BYTES)
-_frame_mv = memoryview(_frame)
-
-
-def _read_frame(stream):
-    """Fill the shared buffer with exactly one frame. False at end of stream."""
-    got = 0
-    while got < FRAME_BYTES:
-        n = stream.readinto(_frame_mv[got:])
-        if not n:
-            return False
-        got += n
-    return True
 
 
 def _process(raw16):
@@ -160,24 +146,87 @@ def watchdog():
                 pass
 
 
+def probe_source():
+    """
+    Work out what is on the device: ('bayer'|'mjpeg'|None, width, height).
+
+    MJPEG is preferred when offered - a UVC camera has already done the
+    debayer, exposure and white balance in hardware, and its frames can be
+    passed straight through without a decode/encode round trip.
+    """
+    try:
+        out = subprocess.run(["v4l2-ctl", "-d", DEV, "--list-formats"],
+                             capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return None, 0, 0
+    if "MJPG" in out:
+        return "mjpeg", MJPEG_W, MJPEG_H
+    if "BA10" in out:
+        return "bayer", BAYER_W, BAYER_H
+    return None, 0, 0
+
+
+def stream_mjpeg(proc, min_dt):
+    """
+    Pass UVC frames through untouched.
+
+    The camera already emits JPEG, so the frames are split on their own
+    SOI/EOI markers and re-served as-is. No decode, no re-encode.
+    """
+    buf = bytearray()
+    last_proc, last_tick, count = 0.0, time.time(), 0
+    got_any = False
+    while True:
+        chunk = proc.stdout.read(65536)
+        if not chunk:
+            return got_any
+        buf += chunk
+        while True:
+            start = buf.find(b"\xff\xd8")
+            if start < 0:
+                del buf[:-1]
+                break
+            end = buf.find(b"\xff\xd9", start + 2)
+            if end < 0:
+                if start:
+                    del buf[:start]
+                break
+            frame = bytes(buf[start:end + 2])
+            del buf[:end + 2]
+            got_any = True
+            now = time.time()
+            if now - last_proc < min_dt:
+                continue
+            last_proc = now
+            count += 1
+            fps = count / (now - last_tick) if now > last_tick else 0.0
+            if now - last_tick > 3.0:
+                last_tick, count = now, 0
+            _publish(frame, True, "", fps)
+
+
 def capture_loop():
     min_dt = 1.0 / TARGET_FPS
+    global _proc
     while True:
         if not os.path.exists(DEV):
-            _publish(_offline_frame("%s not present - check the ribbon cable" % DEV),
+            _publish(_offline_frame("%s not present - check the cable" % DEV),
                      False, "no such device")
             time.sleep(2.0)
             continue
 
-        # Capturing 38 fps to use 6 wastes CSI bandwidth and a memcpy per frame.
-        # Ask the sensor for close to what we actually consume.
-        subprocess.run(["v4l2-ctl", "-d", DEV, "-c", "frame_rate=%d" % SENSOR_FPS],
-                       capture_output=True)
+        kind, w, h = probe_source()
+        if kind is None:
+            _publish(_offline_frame("no usable format on %s" % DEV),
+                     False, "no usable format")
+            time.sleep(2.0)
+            continue
 
-        global _proc
+        fmt = "MJPG" if kind == "mjpeg" else "BA10"
+        print("[camera] %s %dx%d %s" % (DEV, w, h, fmt), flush=True)
         proc = subprocess.Popen(
             ["v4l2-ctl", "-d", DEV,
-             "--set-fmt-video=width=%d,height=%d,pixelformat=BA10" % (W, H),
+             "--set-fmt-video=width=%d,height=%d,pixelformat=%s" % (w, h, fmt),
              "--stream-mmap", "--stream-to=-"],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
         )
@@ -186,6 +235,7 @@ def capture_loop():
         # fills in seconds at sensor rate, blocks its writes, and silently stops
         # the video stream - so stderr MUST be consumed continuously.
         tail = []
+
         def _drain(pipe, sink):
             try:
                 for line in iter(pipe.readline, b""):
@@ -196,29 +246,13 @@ def capture_loop():
             except Exception:
                 pass
         threading.Thread(target=_drain, args=(proc.stderr, tail), daemon=True).start()
-        last_proc, last_tick, count = 0.0, time.time(), 0
+
         got_any = False
         try:
-            while True:
-                if not _read_frame(proc.stdout):
-                    break
-                got_any = True
-                now = time.time()
-                if now - last_proc < min_dt:
-                    continue                            # drained, but skipped
-                last_proc = now
-
-                # Shares the buffer; processing finishes before the next read.
-                raw = np.frombuffer(_frame, dtype=np.uint16).reshape(H, W)
-                ok, jpg = cv2.imencode(".jpg", _process(raw),
-                                       [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY])
-                if not ok:
-                    continue
-                count += 1
-                fps = count / (now - last_tick) if now > last_tick else 0.0
-                if now - last_tick > 3.0:
-                    last_tick, count = now, 0
-                _publish(jpg.tobytes(), True, "", fps)
+            if kind == "mjpeg":
+                got_any = stream_mjpeg(proc, min_dt)
+            else:
+                got_any = stream_bayer(proc, min_dt, w, h)
         finally:
             try:
                 proc.kill()
@@ -228,6 +262,37 @@ def capture_loop():
             if not got_any:
                 _publish(_offline_frame(err or "no frames"), False, err or "no frames")
         time.sleep(1.5)                                 # hiccup -> reopen
+
+
+def stream_bayer(proc, min_dt, w, h):
+    """CSI path: raw 10-bit Bayer needs the full conversion before it is JPEG."""
+    frame_bytes = w * h * 2
+    buf = bytearray(frame_bytes)
+    mv = memoryview(buf)
+    last_proc, last_tick, count = 0.0, time.time(), 0
+    got_any = False
+    while True:
+        got = 0
+        while got < frame_bytes:
+            n = proc.stdout.readinto(mv[got:])
+            if not n:
+                return got_any
+            got += n
+        got_any = True
+        now = time.time()
+        if now - last_proc < min_dt:
+            continue                                    # drained, but skipped
+        last_proc = now
+        raw = np.frombuffer(buf, dtype=np.uint16).reshape(h, w)
+        ok, jpg = cv2.imencode(".jpg", _process(raw),
+                               [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY])
+        if not ok:
+            continue
+        count += 1
+        fps = count / (now - last_tick) if now > last_tick else 0.0
+        if now - last_tick > 3.0:
+            last_tick, count = now, 0
+        _publish(jpg.tobytes(), True, "", fps)
 
 
 PAGE = b"""<!doctype html><meta charset="utf-8"><title>ProInspect camera</title>
@@ -253,14 +318,15 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/status":
             with _lock:
-                age = time.time() - (_state["stamp"] or 0)
+                stamp = _state["stamp"]
+                age = (time.time() - stamp) if stamp else None
                 # A panel showing LIVE over a frozen image is worse than one
                 # that admits it has stalled.
-                stale = _state["online"] and age > 3.0
+                stale = _state["online"] and age is not None and age > 3.0
                 body = json.dumps({
                     "online": _state["online"] and not stale,
                     "fps": 0.0 if stale else round(_state["fps"], 1),
-                    "age": round(age, 1),
+                    "age": round(age, 1) if age is not None else None,
                     "error": "stalled - no frame for %.0fs" % age if stale
                              else _state["error"],
                 }).encode()
