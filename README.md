@@ -109,3 +109,21 @@ and the bottom bar.
 `i2cdetect -y -r 10` — an empty scan means the sensor is not answering
 electrically, and no amount of driver reloading will help. Contacts face the
 heatsink; power down before reseating.
+
+### Choosing a camera
+
+Video node numbers shuffle on every replug, so the service resolves cameras by
+the stable `/dev/v4l/by-id` name and streams the first node that actually
+offers a capture format.
+
+```
+curl -s localhost:8080/cameras   # what is attached, with stable ids
+curl -s localhost:8080/status    # which one is live right now
+```
+
+To pin a specific camera, set a substring of its by-id name or card name in
+`proinspect-camera.service`:
+
+```
+Environment=PROINSPECT_CAMERA=OPENAICAM
+```

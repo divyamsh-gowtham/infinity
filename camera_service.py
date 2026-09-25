@@ -25,7 +25,12 @@ import cv2
 import numpy as np
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-DEV = "/dev/video0"
+# /dev/videoN numbering shuffles every time a camera is replugged, so the
+# device is resolved by stable identity instead. PROINSPECT_CAMERA may hold a
+# substring of a /dev/v4l/by-id name to pin a particular camera; otherwise the
+# first node that actually offers a capture format wins.
+BY_ID = "/dev/v4l/by-id"
+CAMERA_PREF = os.environ.get("PROINSPECT_CAMERA", "").strip()
 
 # The CSI Arducam and a UVC webcam both land on /dev/video0 depending on what
 # is plugged in, and they need completely different handling, so the source is
@@ -43,7 +48,7 @@ SENSOR_FPS = 8                  # ask the sensor for roughly what we consume
 JPEG_QUALITY = 78
 
 _state = {"jpg": None, "seq": 0, "online": False, "fps": 0.0,
-          "error": "starting", "stamp": 0.0}
+          "error": "starting", "stamp": 0.0, "camera": "", "node": ""}
 _lock = threading.Condition()
 # Temporally smoothed levels and white balance, so the picture does not flicker.
 _lo = _hi = _wb = None
@@ -146,7 +151,56 @@ def watchdog():
                 pass
 
 
-def probe_source():
+def list_cameras():
+    """Every video node that really captures, newest-stable-name first."""
+    found, seen = [], set()
+    try:
+        names = sorted(os.listdir(BY_ID))
+    except OSError:
+        names = []
+    nodes = [(n, os.path.realpath(os.path.join(BY_ID, n))) for n in names]
+    # Fall back to a raw scan if by-id is missing (older udev, odd drivers).
+    if not nodes:
+        nodes = [("", "/dev/video%d" % i) for i in range(10)
+                 if os.path.exists("/dev/video%d" % i)]
+    for name, node in nodes:
+        if node in seen or not os.path.exists(node):
+            continue
+        seen.add(node)
+        try:
+            out = subprocess.run(["v4l2-ctl", "-d", node, "--list-formats"],
+                                 capture_output=True, text=True, timeout=6).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        fmts = [f for f in ("MJPG", "BA10", "YUYV") if f in out]
+        if not fmts:
+            continue                      # metadata node, not a capture node
+        try:
+            info = subprocess.run(["v4l2-ctl", "-d", node, "--info"],
+                                  capture_output=True, text=True, timeout=6).stdout
+            card = [l.split(":", 1)[1].strip() for l in info.splitlines()
+                    if "Card type" in l][0]
+        except Exception:
+            card = name or node
+        found.append({"node": node, "id": name, "name": card, "formats": fmts})
+    return found
+
+
+def pick_camera():
+    """Resolve which camera to stream, honouring PROINSPECT_CAMERA if set."""
+    cams = list_cameras()
+    if not cams:
+        return None
+    if CAMERA_PREF:
+        for c in cams:
+            if CAMERA_PREF.lower() in (c["id"] + " " + c["name"]).lower():
+                return c
+        print("[camera] preferred %r not found; using %s"
+              % (CAMERA_PREF, cams[0]["node"]), flush=True)
+    return cams[0]
+
+
+def probe_source(dev):
     """
     Work out what is on the device: ('bayer'|'mjpeg'|None, width, height).
 
@@ -155,7 +209,7 @@ def probe_source():
     passed straight through without a decode/encode round trip.
     """
     try:
-        out = subprocess.run(["v4l2-ctl", "-d", DEV, "--list-formats"],
+        out = subprocess.run(["v4l2-ctl", "-d", dev, "--list-formats"],
                              capture_output=True, text=True, timeout=10).stdout
     except (OSError, subprocess.TimeoutExpired):
         return None, 0, 0
@@ -209,23 +263,27 @@ def capture_loop():
     min_dt = 1.0 / TARGET_FPS
     global _proc
     while True:
-        if not os.path.exists(DEV):
-            _publish(_offline_frame("%s not present - check the cable" % DEV),
-                     False, "no such device")
+        cam = pick_camera()
+        if cam is None:
+            _publish(_offline_frame("no camera detected"), False, "no camera detected")
             time.sleep(2.0)
             continue
 
-        kind, w, h = probe_source()
+        dev = cam["node"]
+        kind, w, h = probe_source(dev)
         if kind is None:
-            _publish(_offline_frame("no usable format on %s" % DEV),
+            _publish(_offline_frame("no usable format on %s" % dev),
                      False, "no usable format")
             time.sleep(2.0)
             continue
 
         fmt = "MJPG" if kind == "mjpeg" else "BA10"
-        print("[camera] %s %dx%d %s" % (DEV, w, h, fmt), flush=True)
+        with _lock:
+            _state["camera"] = cam["name"]
+            _state["node"] = dev
+        print("[camera] %s (%s) %dx%d %s" % (cam["name"], dev, w, h, fmt), flush=True)
         proc = subprocess.Popen(
-            ["v4l2-ctl", "-d", DEV,
+            ["v4l2-ctl", "-d", dev,
              "--set-fmt-video=width=%d,height=%d,pixelformat=%s" % (w, h, fmt),
              "--stream-mmap", "--stream-to=-"],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
@@ -329,7 +387,18 @@ class Handler(BaseHTTPRequestHandler):
                     "age": round(age, 1) if age is not None else None,
                     "error": "stalled - no frame for %.0fs" % age if stale
                              else _state["error"],
+                    "camera": _state["camera"],
+                    "node": _state["node"],
                 }).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        elif path == "/cameras":
+            body = json.dumps(list_cameras()).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
