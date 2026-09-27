@@ -16,6 +16,10 @@ in hardware - while the CSI Arducam's 10-bit Bayer is converted here.
     /snapshot.jpg?cam=<i>       single frame
     /stream.mjpg?cam=<i>        live MJPEG
     /gpu                        inference engine health (GPU, TensorRT, engines)
+    /recipes                    taught recipes on this machine
+    /teach/start?...            begin a teach session; /teach/state to poll it
+    /verify/start?recipe=...    grade every product that passes
+    /teach/stop                 end either
 
 `cam` accepts an index into /cameras, or a substring of a camera's id or name.
 """
@@ -29,6 +33,7 @@ import time
 import cv2
 import numpy as np
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import unquote_plus
 
 # /dev/videoN numbering shuffles every time a camera is replugged, so devices
 # are resolved by stable identity instead.
@@ -600,6 +605,88 @@ poll(); setInterval(poll,2000);
 </script>"""
 
 
+# ------------------------------------------------------------------- sessions
+# One teach-or-verify session at a time. The HMI drives it and polls
+# /teach/state; nothing about the sequence lives in the page.
+_session = None
+_session_lock = threading.Lock()
+
+
+def _frame_getter(key):
+    """Newest JPEG for a camera slot, falling back to its last good frame."""
+    def get():
+        cam, cid = resolve_slot(key)
+        if cam is not None:
+            got = cam.wait_frame(-1, timeout=1.0)
+            if got:
+                return got[0]
+        return last_good(cid)
+    return get
+
+
+def session_start(mode, params):
+    global _session
+    import teach_session
+    from inspect_core import Roi, load, RECIPES
+    from trigger import Gate
+
+    golden = None
+    if mode == "verify":
+        name = params.get("recipe") or ""
+        path = RECIPES / name if name else None
+        if path is None or not path.exists():
+            raise FileNotFoundError(f"no such recipe: {name!r}")
+        golden = load(path)
+
+    def f(name, default):
+        try:
+            return float(params.get(name) or default)
+        except ValueError:
+            return default
+
+    roi = Roi(f("rx", 0.28), f("ry", 0.42), f("rw", 0.44), f("rh", 0.20))
+    gate = Gate(f("gx", 0.28), f("gy", 0.22), f("gw", 0.44), f("gh", 0.56))
+
+    with _session_lock:
+        if _session is not None and _session.is_alive():
+            _session.stop()
+        sess = teach_session.Session(
+            _frame_getter(params.get("cam")), mode=mode,
+            product=params.get("product") or (golden.product if golden else ""),
+            recipe=params.get("recipe") or (golden.recipe if golden else ""),
+            expected=params.get("expected") or (golden.expected if golden else ""),
+            samples=int(f("samples", 8)), golden=golden, roi=roi, gate=gate)
+        _session = sess
+    sess.start()
+    return sess
+
+
+def session_state():
+    with _session_lock:
+        sess = _session
+    if sess is None:
+        return {"phase": "idle", "message": "Not started", "mode": "", "hint": "",
+                "progress": 0.0, "samples": 0, "want": 0, "error": "",
+                "counts": {"pass": 0, "fail": 0}, "verdicts": []}
+    return sess.state()
+
+
+def recipe_list():
+    from inspect_core import RECIPES
+    out = []
+    for q in sorted(RECIPES.glob("*.json")):
+        try:
+            d = json.loads(q.read_text())
+            out.append({"file": q.name, "product": d.get("product", ""),
+                        "recipe": d.get("recipe", ""),
+                        "expected": d.get("expected", ""),
+                        "samples": d.get("samples", 0),
+                        "taught_at": d.get("taught_at", 0)})
+        except Exception as exc:
+            out.append({"file": q.name, "error": str(exc)})
+    return out
+
+
 # --------------------------------------------------------------------------- gpu
 # The HMI needs to show whether the inference engine is actually up, and an
 # operator needs to see that without SSH. Kept here rather than in gpu.py so a
@@ -666,7 +753,7 @@ class Handler(BaseHTTPRequestHandler):
         q = self.path.split("?", 1)[1]
         for part in q.split("&"):
             if part.startswith(name + "="):
-                return part.split("=", 1)[1]
+                return unquote_plus(part.split("=", 1)[1])
         return None
 
     def _send(self, body, ctype):
@@ -740,6 +827,31 @@ class Handler(BaseHTTPRequestHandler):
                     self.wfile.write(b"\r\n")
             except (BrokenPipeError, ConnectionResetError):
                 pass
+
+        elif path == "/recipes":
+            self._send(json.dumps(recipe_list()).encode(), "application/json")
+
+        elif path in ("/teach/start", "/verify/start"):
+            mode = "teach" if path == "/teach/start" else "verify"
+            params = {k: self._param(k) for k in
+                      ("cam", "product", "recipe", "expected", "samples",
+                       "rx", "ry", "rw", "rh", "gx", "gy", "gw", "gh")}
+            try:
+                session_start(mode, params)
+                body = json.dumps({"ok": True, "mode": mode})
+            except Exception as exc:
+                body = json.dumps({"ok": False,
+                                   "error": f"{type(exc).__name__}: {exc}"})
+            self._send(body.encode(), "application/json")
+
+        elif path == "/teach/state":
+            self._send(json.dumps(session_state()).encode(), "application/json")
+
+        elif path == "/teach/stop":
+            with _session_lock:
+                if _session is not None:
+                    _session.stop()
+            self._send(json.dumps({"ok": True}).encode(), "application/json")
 
         elif path == "/slots":
             # Why a tile went blank, without guessing: what slots exist, which

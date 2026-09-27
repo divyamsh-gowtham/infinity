@@ -1,0 +1,216 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>ProInspect &middot; Teach Mode</title>
+<link rel="stylesheet" href="fonts.css">
+<link rel="stylesheet" href="app.css">
+<style>
+  .work{position:relative;z-index:1;flex:1;min-height:0;
+        display:grid;grid-template-columns:1fr 420px;gap:14px;padding:14px 20px;}
+  .feed{position:relative;background:#0D1922;border:1px solid var(--line);
+        border-radius:10px;overflow:hidden;display:flex;align-items:center;justify-content:center;}
+  .feed img{width:100%;height:100%;object-fit:contain;display:block;}
+  /* Gate the product must cross, and the window the code is read from. Drawn so
+     the operator can see WHERE to pass the product instead of guessing. */
+  .gate,.roi{position:absolute;pointer-events:none;}
+  .gate{left:28%;top:22%;width:44%;height:56%;border:2px dashed rgba(255,255,255,.34);border-radius:6px;}
+  .roi{left:28%;top:42%;width:44%;height:20%;border:2px solid var(--live);border-radius:4px;
+       box-shadow:0 0 0 1px rgba(0,0,0,.4);}
+  .roi::after{content:'READ WINDOW';position:absolute;left:0;top:-19px;font:600 10px/1 var(--mono);
+              letter-spacing:.12em;color:#fff;background:var(--live);padding:3px 6px;border-radius:3px;}
+
+  .panel{display:flex;flex-direction:column;gap:12px;min-height:0;}
+  .card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:18px 20px;}
+
+  .stage{flex:0 0 auto;border-left:5px solid var(--live);}
+  .stage .ph{font:600 10.5px/1 var(--mono);letter-spacing:.14em;text-transform:uppercase;
+             color:var(--ink-dim);margin-bottom:10px;}
+  .stage .msg{font-size:31px;font-weight:600;letter-spacing:-.6px;line-height:1.1;}
+  .stage .hint{font-size:14px;color:var(--ink-dim);margin-top:8px;line-height:1.45;}
+  .stage.go{border-left-color:var(--ok);}
+  .stage.wait{border-left-color:var(--warn);}
+  .stage.err{border-left-color:var(--fail);}
+
+  .bar{height:9px;background:#DFE7EC;border-radius:5px;overflow:hidden;margin-top:14px;}
+  .bar i{display:block;height:100%;background:var(--live);border-radius:5px;transition:width .25s;}
+
+  .big{display:flex;gap:10px;}
+  .big .n{flex:1;text-align:center;background:var(--card);border:1px solid var(--line);
+          border-radius:8px;padding:12px 8px;}
+  .big .n b{display:block;font-size:30px;font-weight:600;font-variant-numeric:tabular-nums;line-height:1;}
+  .big .n s{display:block;text-decoration:none;font:600 10px/1 var(--mono);letter-spacing:.1em;
+            text-transform:uppercase;color:var(--ink-dim);margin-top:7px;}
+  .n.ok b{color:var(--ok)} .n.bad b{color:var(--fail)}
+
+  .btns{display:flex;gap:10px;flex-wrap:wrap;}
+  button{font:600 15px var(--sans);padding:15px 20px;border-radius:9px;border:1px solid var(--line);
+         background:var(--card);color:var(--ink);cursor:pointer;flex:1;min-width:140px;}
+  button.pri{background:var(--brand);border-color:var(--brand);color:#fff;}
+  button.go{background:var(--ok);border-color:var(--ok);color:#fff;}
+  button:disabled{opacity:.42;cursor:default;}
+
+  .log{flex:1;min-height:0;overflow-y:auto;background:var(--card);border:1px solid var(--line);
+       border-radius:10px;padding:10px 12px;}
+  .log .row{display:flex;gap:9px;align-items:center;padding:8px 4px;border-bottom:1px solid var(--line-soft);
+            font-size:13px;}
+  .log .row:last-child{border-bottom:none}
+  .log .v{font:700 10px/1 var(--mono);letter-spacing:.08em;padding:4px 7px;border-radius:4px;}
+  .v.p{background:var(--ok-soft);color:var(--ok)} .v.f{background:var(--fail-soft);color:var(--fail)}
+  .log .why{color:var(--ink-dim);flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .log .t{font:400 11px var(--mono);color:var(--ink-faint)}
+  .empty{color:var(--ink-dim);font-size:13px;padding:12px 4px;}
+
+  .meta{display:flex;gap:14px;font:400 11.5px var(--mono);color:var(--ink-faint);flex-wrap:wrap;}
+  @media (max-width:1100px){ .work{grid-template-columns:1fr} }
+</style>
+</head>
+<body>
+
+<div class="topbar">
+  <a class="backbtn" href="index.html">
+    <svg viewBox="0 0 24 24"><path d="M15 18l-6-6 6-6"/></svg>Home
+  </a>
+  <div class="rule"></div>
+  <div class="station">
+    <div class="t">Teach Mode</div>
+    <div class="s" id="subhead">Ready</div>
+  </div>
+  <div class="spacer"></div>
+  <div class="brand">
+    <img class="logo" id="logo" src="logo-icon.png" alt="">
+    <div class="wm">Pro<span>Inspect</span></div>
+  </div>
+</div>
+
+<div class="work">
+  <div class="feed">
+    <img id="cam" alt="Live view">
+    <div class="gate"></div>
+    <div class="roi"></div>
+  </div>
+
+  <div class="panel">
+    <div class="card stage" id="stage">
+      <div class="ph" id="ph">Stage</div>
+      <div class="msg" id="msg">Press Teach to begin</div>
+      <div class="hint" id="hint">The machine will tell you when to pass product.</div>
+      <div class="bar"><i id="bar" style="width:0%"></i></div>
+    </div>
+
+    <div class="big">
+      <div class="n"><b id="nsamp">0</b><s>Samples</s></div>
+      <div class="n ok"><b id="npass">0</b><s>Pass</s></div>
+      <div class="n bad"><b id="nfail">0</b><s>Fail</s></div>
+    </div>
+
+    <div class="btns">
+      <button class="pri" id="bteach">Teach good product</button>
+      <button class="go" id="bverify" disabled>Verify</button>
+      <button id="bstop" disabled>Stop</button>
+    </div>
+
+    <div class="log" id="log"><div class="empty">Verdicts will appear here.</div></div>
+    <div class="meta">
+      <span id="mrec">no recipe</span><span id="mtrig">trigger idle</span>
+    </div>
+  </div>
+</div>
+
+<script src="app.js"></script>
+<script>
+(function(){
+  var CAM = 'http://127.0.0.1:8080';
+  function $(i){ return document.getElementById(i); }
+  function esc(s){ return String(s==null?'':s).replace(/[&<>"]/g, function(c){
+    return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]; }); }
+
+  // ---- live feed. Snapshot polling, not the MJPEG stream: WebKit burns a full
+  // core servicing multipart/x-mixed-replace on this panel.
+  var img = $('cam'), FEED_MS = 70;
+  (function pump(){
+    var probe = new Image();
+    probe.onload = function(){ img.src = probe.src; setTimeout(pump, FEED_MS); };
+    probe.onerror = function(){ setTimeout(pump, 1000); };
+    probe.src = CAM + '/snapshot.jpg?cam=0&t=' + Date.now();
+  })();
+
+  // ---- session control
+  var lastRecipe = null;
+  function post(url){
+    return fetch(url, {cache:'no-store'}).then(function(r){ return r.json(); });
+  }
+  $('bteach').onclick = function(){
+    $('log').innerHTML = '<div class="empty">Teaching - no verdicts yet.</div>';
+    post(CAM + '/teach/start?product=Batch&recipe=running&samples=8')
+      .then(function(r){ if(!r.ok) fail(r.error); });
+  };
+  $('bverify').onclick = function(){
+    if(!lastRecipe) return;
+    post(CAM + '/verify/start?recipe=' + encodeURIComponent(lastRecipe))
+      .then(function(r){ if(!r.ok) fail(r.error); });
+  };
+  $('bstop').onclick = function(){ post(CAM + '/teach/stop'); };
+
+  function fail(e){
+    $('stage').className = 'card stage err';
+    $('ph').textContent = 'Error';
+    $('msg').textContent = 'Could not start';
+    $('hint').textContent = e || 'unknown';
+  }
+
+  // Which phases mean "the operator should be doing something right now".
+  var ACT = {collect:1, verify:1}, HOLD = {empty:1, teaching:1, starting:1};
+
+  var seen = 0;
+  function render(s){
+    $('ph').textContent = (s.mode ? s.mode.toUpperCase() + ' · ' : '') + (s.phase || 'idle');
+    $('msg').textContent = s.message || '';
+    $('hint').textContent = s.error || s.hint || '';
+    $('bar').style.width = Math.round((s.progress || 0) * 100) + '%';
+    $('stage').className = 'card stage' +
+      (s.phase === 'error' ? ' err' : ACT[s.phase] ? ' go' : HOLD[s.phase] ? ' wait' : '');
+    $('subhead').textContent = s.message || 'Ready';
+
+    $('nsamp').textContent = s.samples + (s.want ? ' / ' + s.want : '');
+    $('npass').textContent = (s.counts && s.counts.pass) || 0;
+    $('nfail').textContent = (s.counts && s.counts.fail) || 0;
+
+    var t = s.trigger || {};
+    $('mtrig').textContent = 'presence ' + (t.presence != null ? t.presence.toFixed(4) : '-') +
+      '  centring ' + (t.centring != null ? t.centring.toFixed(2) : '-') +
+      '  ' + (t.armed ? 'armed' : 'holding') + '  fires ' + (t.fires || 0);
+
+    var running = s.phase && ['idle','done','error','stopped'].indexOf(s.phase) < 0;
+    $('bteach').disabled = running;
+    $('bstop').disabled = !running;
+
+    if (s.result && s.result.saved) {
+      lastRecipe = s.result.saved;
+      $('mrec').textContent = 'recipe ' + s.result.saved + ' · ' + s.result.samples + ' samples' +
+        ' · offset ±' + s.result.max_offset + 'px';
+      $('bverify').disabled = running;
+    }
+
+    if (s.verdicts && s.verdicts.length) {
+      var rows = s.verdicts.slice().reverse().map(function(v){
+        return '<div class="row"><span class="v ' + (v.ok?'p':'f') + '">' +
+               (v.ok?'PASS':'FAIL') + '</span><span class="why">' +
+               esc(v.ok ? ('match ' + v.match) : v.reasons.join('; ')) +
+               '</span><span class="t">' + esc(v.at) + '</span></div>';
+      }).join('');
+      if (rows !== seen) { $('log').innerHTML = rows; seen = rows; }
+    }
+  }
+
+  (function poll(){
+    fetch(CAM + '/teach/state', {cache:'no-store'})
+      .then(function(r){ return r.json(); })
+      .then(render)
+      .catch(function(){})
+      .then(function(){ setTimeout(poll, 400); });
+  })();
+})();
+</script>
+</body>
+</html>
