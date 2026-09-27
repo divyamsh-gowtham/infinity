@@ -180,9 +180,12 @@
   }).catch(function(){});
 
   // ---- live feed --------------------------------------------------------
-  (function pump(){ var p=new Image(), el=$('cam');
-    p.onload=function(){ el.src=p.src; setTimeout(pump,70); };
-    p.onerror=function(){ setTimeout(pump,1000); };
+  // The feed stops when the page is replaced by the not-taught notice; the
+  // element it was painting into is gone, and a pump that kept firing threw
+  // on every frame.
+  (function pump(){ var el=$('cam'); if(!el) return; var p=new Image();
+    p.onload=function(){ var e=$('cam'); if(e){ e.src=p.src; setTimeout(pump,70); } };
+    p.onerror=function(){ if($('cam')) setTimeout(pump,1000); };
     p.src=CAM+'/snapshot.jpg?cam=0&t='+Date.now(); })();
 
   // ---- verdicts ---------------------------------------------------------
