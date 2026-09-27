@@ -44,7 +44,9 @@ BAYER_W, BAYER_H = 1920, 1200      # AR0234 over CSI, 10-bit Bayer
 MJPEG_W, MJPEG_H = 1280, 720       # UVC webcam, already-compressed frames
 OUT_W, OUT_H = BAYER_W // 2, BAYER_H // 2
 
-TARGET_FPS = 6                     # each frame costs twice: here and in WebKit
+TARGET_FPS = 20                    # MJPEG passthrough is ~1% of a core;
+                                   # the old cap of 6 dated from the CPU
+                                   # Bayer pipeline and is no longer needed
 JPEG_QUALITY = 78
 RESCAN_SECONDS = 4.0               # how often to look for plugged/unplugged cameras
 STALE_SECONDS = 3.0                # past this, a camera is reported offline
