@@ -8,17 +8,36 @@
 <style>
   .work{position:relative;z-index:1;flex:1;min-height:0;
         display:grid;grid-template-columns:1fr 420px;gap:14px;padding:14px 20px;}
+  .stagewrap{display:flex;align-items:center;justify-content:center;min-width:0;}
   .feed{position:relative;background:#0D1922;border:1px solid var(--line);
-        border-radius:10px;overflow:hidden;display:flex;align-items:center;justify-content:center;}
-  .feed img{width:100%;height:100%;object-fit:contain;display:block;}
+        border-radius:10px;overflow:hidden;width:100%;aspect-ratio:16/9;max-height:100%;}
+  .feed img{width:100%;height:100%;object-fit:fill;display:block;}
   /* Gate the product must cross, and the window the code is read from. Drawn so
      the operator can see WHERE to pass the product instead of guessing. */
-  .gate,.roi{position:absolute;pointer-events:none;}
-  .gate{left:28%;top:22%;width:44%;height:56%;border:2px dashed rgba(255,255,255,.34);border-radius:6px;}
-  .roi{left:28%;top:42%;width:44%;height:20%;border:2px solid var(--live);border-radius:4px;
-       box-shadow:0 0 0 1px rgba(0,0,0,.4);}
-  .roi::after{content:'READ WINDOW';position:absolute;left:0;top:-19px;font:600 10px/1 var(--mono);
-              letter-spacing:.12em;color:#fff;background:var(--live);padding:3px 6px;border-radius:3px;}
+  .gate{position:absolute;pointer-events:none;border:2px dashed rgba(255,255,255,.34);border-radius:6px;}
+  .roi{position:absolute;border:2px solid var(--live);border-radius:4px;
+       box-shadow:0 0 0 1px rgba(0,0,0,.45);touch-action:none;}
+  .roi::after{content:'READ WINDOW';position:absolute;left:-2px;top:-20px;font:600 10px/1 var(--mono);
+              letter-spacing:.12em;color:#fff;background:var(--live);padding:3px 6px;border-radius:3px;
+              white-space:nowrap;}
+  .roi.edit{cursor:move;background:rgba(46,124,164,.13);}
+  .roi.edit .h{position:absolute;width:26px;height:26px;background:var(--live);border:2px solid #fff;
+               border-radius:5px;touch-action:none;}
+  .roi .h{display:none}
+  .roi.edit .h.br{right:-13px;bottom:-13px;cursor:nwse-resize}
+  .roi.edit .h.tl{left:-13px;top:-13px;cursor:nwse-resize}
+  .roi.bad{border-color:var(--fail)} .roi.bad::after{background:var(--fail)}
+  .roi.weak{border-color:var(--warn)} .roi.weak::after{background:var(--warn)}
+  .roi.good{border-color:var(--ok)} .roi.good::after{background:var(--ok)}
+
+  .probe{display:flex;gap:10px;align-items:center;padding:12px 14px;border-radius:9px;
+         border:1px solid var(--line);background:var(--card);}
+  .probe .dot{width:11px;height:11px;border-radius:50%;background:var(--ink-faint);flex:0 0 auto}
+  .probe.bad .dot{background:var(--fail)} .probe.weak .dot{background:var(--warn)}
+  .probe.good .dot{background:var(--ok)}
+  .probe .txt{flex:1;min-width:0}
+  .probe .txt b{display:block;font-size:13.5px;font-weight:600}
+  .probe .txt s{display:block;text-decoration:none;font:400 11.5px var(--mono);color:var(--ink-dim);margin-top:3px}
 
   .panel{display:flex;flex-direction:column;gap:12px;min-height:0;}
   .card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:18px 20px;}
@@ -84,10 +103,12 @@
 </div>
 
 <div class="work">
-  <div class="feed">
-    <img id="cam" alt="Live view">
-    <div class="gate"></div>
-    <div class="roi"></div>
+  <div class="stagewrap">
+    <div class="feed" id="feed">
+      <img id="cam" alt="Live view">
+      <div class="gate" id="gateBox"></div>
+      <div class="roi" id="roiBox"><i class="h tl"></i><i class="h br"></i></div>
+    </div>
   </div>
 
   <div class="panel">
@@ -104,8 +125,16 @@
       <div class="n bad"><b id="nfail">0</b><s>Fail</s></div>
     </div>
 
+    <div class="probe" id="probe">
+      <span class="dot"></span>
+      <span class="txt"><b id="pv">Checking the window…</b><s id="pd"></s></span>
+    </div>
+
     <div class="btns">
+      <button id="barea">Move read window</button>
       <button class="pri" id="bteach">Teach good product</button>
+    </div>
+    <div class="btns">
       <button class="go" id="bverify" disabled>Verify</button>
       <button id="bstop" disabled>Stop</button>
     </div>
@@ -135,6 +164,95 @@
     probe.src = CAM + '/snapshot.jpg?cam=0&t=' + Date.now();
   })();
 
+  // ---- read window: drag it onto the code -------------------------------
+  // The operator sets this at the machine by dragging, because only they can
+  // see where the code actually falls in frame. It persists server-side, since
+  // it describes how the camera is mounted rather than the product.
+  var feed = $('feed'), roiBox = $('roiBox'), gateBox = $('gateBox');
+  var R = {rx:.28, ry:.42, rw:.44, rh:.20, gx:.28, gy:.22, gw:.44, gh:.56};
+  var editing = false;
+
+  function paint(){
+    roiBox.style.left = (R.rx*100)+'%';  roiBox.style.top = (R.ry*100)+'%';
+    roiBox.style.width = (R.rw*100)+'%'; roiBox.style.height = (R.rh*100)+'%';
+    gateBox.style.left = (R.gx*100)+'%'; gateBox.style.top = (R.gy*100)+'%';
+    gateBox.style.width = (R.gw*100)+'%';gateBox.style.height = (R.gh*100)+'%';
+  }
+  fetch(CAM + '/roi/get', {cache:'no-store'}).then(function(r){return r.json();})
+    .then(function(d){ R = d; paint(); }).catch(function(){ paint(); });
+
+  function clamp(v,lo,hi){ return v<lo?lo:v>hi?hi:v; }
+  function pt(e){
+    var t = (e.touches && e.touches[0]) || e;
+    var b = feed.getBoundingClientRect();
+    return {x:(t.clientX-b.left)/b.width, y:(t.clientY-b.top)/b.height};
+  }
+  var drag = null;
+  function down(mode){ return function(e){
+    if(!editing) return;
+    e.preventDefault(); e.stopPropagation();
+    drag = {mode:mode, from:pt(e), R:{rx:R.rx, ry:R.ry, rw:R.rw, rh:R.rh}};
+  };}
+  function move(e){
+    if(!drag) return;
+    e.preventDefault();
+    var p = pt(e), dx = p.x-drag.from.x, dy = p.y-drag.from.y, o = drag.R;
+    if(drag.mode==='move'){
+      R.rx = clamp(o.rx+dx, 0, 1-o.rw); R.ry = clamp(o.ry+dy, 0, 1-o.rh);
+    } else if(drag.mode==='br'){
+      R.rw = clamp(o.rw+dx, .06, 1-o.rx); R.rh = clamp(o.rh+dy, .03, 1-o.ry);
+    } else {
+      var nx = clamp(o.rx+dx, 0, o.rx+o.rw-.06), ny = clamp(o.ry+dy, 0, o.ry+o.rh-.03);
+      R.rw = o.rw+(o.rx-nx); R.rh = o.rh+(o.ry-ny); R.rx = nx; R.ry = ny;
+    }
+    paint();
+  }
+  function up(){
+    if(!drag) return;
+    drag = null;
+    // Keep the gate centred on the read window so the trigger fires where we read.
+    R.gx = clamp(R.rx-.02, 0, .94); R.gw = clamp(R.rw+.04, .06, 1-R.gx);
+    R.gy = clamp(R.ry-.14, 0, .9);  R.gh = clamp(R.rh+.28, .06, 1-R.gy);
+    paint();
+    var q = Object.keys(R).map(function(k){ return k+'='+R[k].toFixed(4); }).join('&');
+    fetch(CAM + '/roi/set?' + q, {cache:'no-store'}).catch(function(){});
+  }
+  roiBox.addEventListener('mousedown', down('move'));
+  roiBox.addEventListener('touchstart', down('move'), {passive:false});
+  roiBox.querySelector('.br').addEventListener('mousedown', down('br'));
+  roiBox.querySelector('.br').addEventListener('touchstart', down('br'), {passive:false});
+  roiBox.querySelector('.tl').addEventListener('mousedown', down('tl'));
+  roiBox.querySelector('.tl').addEventListener('touchstart', down('tl'), {passive:false});
+  window.addEventListener('mousemove', move);
+  window.addEventListener('touchmove', move, {passive:false});
+  window.addEventListener('mouseup', up);
+  window.addEventListener('touchend', up);
+
+  $('barea').onclick = function(){
+    editing = !editing;
+    roiBox.classList.toggle('edit', editing);
+    this.textContent = editing ? 'Done moving' : 'Move read window';
+    this.className = editing ? 'pri' : '';
+  };
+
+  // ---- is there anything readable in there right now? --------------------
+  var CLS = {featureless:'bad', weak:'weak', good:'good'};
+  (function probe(){
+    fetch(CAM + '/roi/probe', {cache:'no-store'})
+      .then(function(r){ return r.json(); })
+      .then(function(d){
+        var c = d.ok ? (CLS[d.verdict] || '') : 'bad';
+        $('probe').className = 'probe ' + c;
+        roiBox.className = 'roi ' + (editing?'edit ':'') + c;
+        $('pv').textContent = d.ok ? d.advice : (d.error || 'No frame');
+        $('pd').textContent = d.ok
+          ? ('edges ' + d.edge_pct + '%   focus ' + d.laplacian + '   window ' + d.px[0] + '\u00d7' + d.px[1] + 'px')
+          : '';
+      })
+      .catch(function(){})
+      .then(function(){ setTimeout(probe, 800); });
+  })();
+
   // ---- session control
   var lastRecipe = null;
   function post(url){
@@ -161,6 +279,7 @@
 
   // Which phases mean "the operator should be doing something right now".
   var ACT = {collect:1, verify:1}, HOLD = {empty:1, teaching:1, starting:1};
+  var STOPPED = {idle:1, done:1, error:1, stopped:1, refused:1};
 
   var seen = 0;
   function render(s){
@@ -169,7 +288,8 @@
     $('hint').textContent = s.error || s.hint || '';
     $('bar').style.width = Math.round((s.progress || 0) * 100) + '%';
     $('stage').className = 'card stage' +
-      (s.phase === 'error' ? ' err' : ACT[s.phase] ? ' go' : HOLD[s.phase] ? ' wait' : '');
+      ((s.phase === 'error' || s.phase === 'refused') ? ' err'
+       : ACT[s.phase] ? ' go' : HOLD[s.phase] ? ' wait' : '');
     $('subhead').textContent = s.message || 'Ready';
 
     $('nsamp').textContent = s.samples + (s.want ? ' / ' + s.want : '');
@@ -181,7 +301,7 @@
       '  centring ' + (t.centring != null ? t.centring.toFixed(2) : '-') +
       '  ' + (t.armed ? 'armed' : 'holding') + '  fires ' + (t.fires || 0);
 
-    var running = s.phase && ['idle','done','error','stopped'].indexOf(s.phase) < 0;
+    var running = s.phase && !STOPPED[s.phase];
     $('bteach').disabled = running;
     $('bstop').disabled = !running;
 

@@ -11,6 +11,16 @@ sys.path.insert(0, "/home/jark/proinspect")
 from trigger import SoftwareTrigger, Gate, sharpness
 from inspect_core import teach, grade, Roi
 
+def band(lim):
+    """Render a limit that may be one-sided."""
+    lo, hi = lim.get("min"), lim.get("max")
+    if lo is None:
+        return f"     <= {hi:.4f}"
+    if hi is None:
+        return f"  >= {lo:.4f}       "
+    return f"{lo:.4f} .. {hi:.4f}"
+
+
 W, H = 640, 360
 CODE = "27SEP26 L042"
 rng = np.random.default_rng(11)
@@ -86,7 +96,7 @@ golden = teach([sh["frame"] for _, sh, _ in fires[:TEACH_N]], roi=roi,
 print(f"\n--- taught from the first {TEACH_N} TRIGGERED frames ---")
 for k in ("coverage", "contrast", "sharpness", "match", "ghost"):
     lim = golden.limits[k]
-    print(f"  {k:<11} mean {golden.mean[k]:>8.4f}  band {lim['min']:.4f}..{lim['max']:.4f}")
+    print(f"  {k:<11} mean {golden.mean[k]:>8.4f}  band {band(lim)}")
 print(f"  offset tolerance: +/-{golden.max_offset}px   components "
       f"{golden.limits['components']['min']}-{golden.limits['components']['max']}")
 

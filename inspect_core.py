@@ -56,11 +56,50 @@ MIN_ABS_TOL = {
     "ghost": 0.08,
 }
 
-# Metrics where only an upper bound is a defect. A double print puts MORE
-# structure down, never less.
-UPPER_ONLY = ("ghost",)
+# Which DIRECTION of each metric is actually a defect. Getting this wrong is not
+# a tuning error, it rejects good product outright: a symmetric band on `match`
+# produced limits of 0.574..0.986, so a perfect correlation of 0.99 was rejected
+# for being too good, and every single good pack failed.
+#
+#   lower - only a fall below the taught level is a defect
+#   upper - only a rise above it is a defect
+#   both  - either direction is
+DIRECTION = {
+    "coverage":  "both",    # too little ink = missing print; too much = smear
+    "contrast":  "lower",   # faded ink. Crisper contrast is not a defect.
+    "sharpness": "lower",   # blur. A better-focused frame is not a defect.
+    "match":     "lower",   # a closer match to the golden is not a defect.
+    "ghost":     "upper",   # a double print lays down MORE structure, never less.
+}
+
+# Evidence that the window holds something readable at all. From the real
+# failure: a window of empty bench scored 0.00% edges with a Laplacian variance
+# of 2.4, taught without complaint, and then rejected eight identical products.
+MIN_EDGE_PCT = 0.15
+MIN_TEMPLATE_STD = 8.0
+
+# Samples this dissimilar are not the same product presented the same way -
+# measured 0.78 on a set that was actually motion-blurred smears of different
+# parts of the pack. Teaching from them yields a golden nothing can match.
+MIN_TEACH_MATCH = 0.60
 
 MIN_SAMPLES = 5
+
+
+class TeachError(RuntimeError):
+    """
+    Teaching refused, with a reason the operator can act on.
+
+    Raised rather than returning a poor golden: a silently-accepted bad
+    reference is worse than no reference, because the machine then rejects good
+    product and the operator has no way to see why.
+    """
+
+    def __init__(self, message, advice="", detail=None):
+        super().__init__(message)
+        self.message = message
+        self.advice = advice
+        self.detail = detail or {}
 
 
 @dataclass
@@ -176,9 +215,15 @@ def metrics(gray_roi, template=None):
     resp[max(0, cy - guard):cy + guard + 1, max(0, cx - guard):cx + guard + 1] = -1.0
     ghost = float(resp.max()) if resp.size else 0.0
 
+    # Edge density: the honest test for "is there print here". Noise and blur
+    # both score near zero; characters do not.
+    edges = cv2.Canny(gray_roi, 50, 150)
+    edge_pct = 100.0 * float((edges > 0).sum()) / edges.size
+
     return {"coverage": coverage, "contrast": contrast,
             "sharpness": sharpness, "components": components,
-            "ghost": ghost, "match": 1.0, "offset_x": 0, "offset_y": 0}
+            "ghost": ghost, "edge_pct": edge_pct,
+            "match": 1.0, "offset_x": 0, "offset_y": 0}
 
 
 def _align(crops):
@@ -266,19 +311,46 @@ def teach(frames, roi=None, product="", recipe="", expected="", max_offset=None,
     shape = crops[0].shape
     if any(c.shape != shape for c in crops):
         raise ValueError("frames differ in size - teach on one camera at one resolution")
+    # Alignment is used ONLY to build a clean template. Measuring on the aligned
+    # crops as well destroyed the very thing max_offset is meant to capture -
+    # the positional spread - so it came out at the floor of 8px regardless of
+    # how much the product actually moved, and good product failed on offset.
     aligned = _align(crops)
     full = np.median(np.stack(aligned), axis=0).astype(np.uint8)
     template = _trim(full, search_margin)
 
-    # Measured on the same window geometry grading will use: the aligned,
-    # trimmed window. Measuring the full ROI here and a trimmed window there
-    # would make every taught threshold subtly wrong.
+    if float(template.std()) < MIN_TEMPLATE_STD:
+        raise TeachError(
+            "Nothing to learn in the inspection window",
+            "The window is almost featureless. Move it onto the printed code, "
+            "check focus, and add light.",
+            {"template_std": round(float(template.std()), 2)})
+
+    tm = metrics(template)
+    if tm["edge_pct"] < MIN_EDGE_PCT:
+        raise TeachError(
+            "No printed detail in the inspection window",
+            "Edge density is near zero - this is blank surface or motion blur, "
+            "not print. Hold the product still, focus the lens, add light.",
+            {"edge_pct": round(tm["edge_pct"], 3)})
+
+    # Measured exactly the way grade() will measure: locate the template inside
+    # the ORIGINAL crop, then measure the window it lands on.
     rows = []
-    for c in aligned:
-        win, peak, _, _ = _locate(c, template)
+    for c in crops:
+        win, peak, dx, dy = _locate(c, template)
         m = metrics(win)
-        m["match"] = peak
+        m["match"], m["offset_x"], m["offset_y"] = peak, dx, dy
         rows.append(m)
+
+    mean_match = float(np.mean([r["match"] for r in rows]))
+    if mean_match < MIN_TEACH_MATCH:
+        raise TeachError(
+            "These samples are not the same thing",
+            f"They only agree with each other {mean_match*100:.0f}%. Usually this "
+            "is motion blur, or the product arriving in a different place each "
+            "time. Present it the same way each pass, and add light.",
+            {"mean_match": round(mean_match, 3), "samples": len(crops)})
     keys = ("coverage", "contrast", "sharpness", "match", "ghost")
     mean = {k: float(np.mean([r[k] for r in rows])) for k in keys}
     spread = {k: float(np.std([r[k] for r in rows])) for k in keys}
@@ -290,8 +362,10 @@ def teach(frames, roi=None, product="", recipe="", expected="", max_offset=None,
             tol = max(SIGMA * spread[k], MIN_ABS_TOL[k])
         else:
             tol = max(SIGMA * spread[k], MIN_REL_TOL[k] * abs(mean[k]))
-        lo = -1.0 if k in UPPER_ONLY else round(mean[k] - tol, 5)
-        limits[k] = {"min": lo, "max": round(mean[k] + tol, 5)}
+        d = DIRECTION.get(k, "both")
+        lo = round(mean[k] - tol, 5) if d in ("lower", "both") else None
+        hi = round(mean[k] + tol, 5) if d in ("upper", "both") else None
+        limits[k] = {"min": lo, "max": hi}
     # A band, not an exact count. A connected-component count is only a proxy
     # for character count: two characters that touch merge into one blob, and a
     # stroke that sits right on the Otsu threshold splits one into two. Demanding
@@ -362,13 +436,14 @@ def grade(frame, golden, read=None):
         lim = golden.limits.get(k)
         if not lim:
             continue
-        if m[k] < lim["min"]:
-            reasons.append(f"{label} {m[k]:.3f} below {lim['min']:.3f}")
-        elif m[k] > lim["max"]:
-            reasons.append(f"{label} {m[k]:.3f} above {lim['max']:.3f}")
+        lo, hi = lim.get("min"), lim.get("max")
+        if lo is not None and m[k] < lo:
+            reasons.append(f"{label} {m[k]:.3f} below {lo:.3f}")
+        elif hi is not None and m[k] > hi:
+            reasons.append(f"{label} {m[k]:.3f} above {hi:.3f}")
 
     cl = golden.limits.get("components")
-    if cl and not (cl["min"] <= m["components"] <= cl["max"]):
+    if cl and cl.get("min") is not None and not (cl["min"] <= m["components"] <= cl["max"]):
         reasons.append(f"character count {m['components']}, expected "
                        f"{cl['min']}-{cl['max']}")
 

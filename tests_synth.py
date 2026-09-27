@@ -9,6 +9,16 @@ import cv2, numpy as np
 sys.path.insert(0, "/home/jark/proinspect")
 from inspect_core import teach, grade, Roi
 
+def band(lim):
+    """Render a limit that may be one-sided."""
+    lo, hi = lim.get("min"), lim.get("max")
+    if lo is None:
+        return f"     <= {hi:.4f}"
+    if hi is None:
+        return f"  >= {lo:.4f}       "
+    return f"{lo:.4f} .. {hi:.4f}"
+
+
 W, H = 640, 360
 CODE = "27SEP26 L042"
 rng = np.random.default_rng(7)
@@ -30,7 +40,7 @@ print(f"taught from {golden.samples} synthetic good packs")
 print("  metric        taught mean   allowed band")
 for k in ("coverage", "contrast", "sharpness", "match", "ghost"):
     lim = golden.limits[k]
-    print(f"  {k:<13} {golden.mean[k]:>10.4f}   {lim['min']:.4f} .. {lim['max']:.4f}")
+    print(f"  {k:<13} {golden.mean[k]:>10.4f}   {band(lim)}")
 cl = golden.limits["components"]
 print(f"  {'components':<13} {golden.mean['components']:>10}   {cl['min']}-{cl['max']}")
 

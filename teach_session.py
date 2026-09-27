@@ -19,6 +19,8 @@ golden taught from hand-picked frames describes a delivery path that never
 happens on the line, and then every real pack fails.
 """
 
+import pathlib
+import shutil
 import threading
 import time
 import traceback
@@ -27,8 +29,14 @@ import cv2
 import numpy as np
 
 import inspect_core
-from inspect_core import Roi, grade, save, teach
+from inspect_core import Roi, TeachError, grade, metrics, save, teach, to_gray
 from trigger import Gate, SoftwareTrigger
+
+# Every frame the machine actually learned from is written here. Without this
+# there was no way to answer "what did it see?" after a bad teach - the samples
+# lived only in memory and the operator was left with eight rejects and no
+# explanation.
+SAMPLES = pathlib.Path(__file__).resolve().parent / "debug" / "samples"
 
 EMPTY_SECONDS = 8.0            # long enough to average out belt texture
 COLLECT_TIMEOUT = 180.0        # give up waiting for product rather than hang
@@ -59,6 +67,7 @@ class Session(threading.Thread):
         self.samples = []
         self.stop_flag = False
         self.error = ""
+        self.detail = {}
         self.result = None
         self.verdicts = []
         self.counts = {"pass": 0, "fail": 0}
@@ -80,6 +89,7 @@ class Session(threading.Thread):
                 "samples": len(self.samples), "want": self.want,
                 "error": self.error, "counts": dict(self.counts),
                 "elapsed": round(time.time() - self.started, 1),
+                "detail": dict(self.detail),
                 "product": self.product, "recipe": self.recipe,
                 "expected": self.expected,
                 "verdicts": self.verdicts[-8:],
@@ -115,6 +125,12 @@ class Session(threading.Thread):
                 self._verify()
             else:
                 self._teach()
+        except TeachError as exc:
+            # Expected, actionable refusal - not a crash. The operator gets the
+            # reason and what to do, not a traceback.
+            self.error = exc.message
+            self.detail = exc.detail
+            self._set("refused", exc.message, exc.advice, 0.0)
         except Exception as exc:
             self.error = f"{type(exc).__name__}: {exc}"
             traceback.print_exc()
@@ -155,7 +171,41 @@ class Session(threading.Thread):
     def _progress(self):
         return len(self.samples) / self.want if self.want else 0.0
 
+    def _preflight(self):
+        """
+        Refuse to teach against a window with nothing readable in it.
+
+        This is the check whose absence cost eight samples: the window held
+        blank bench, every threshold came out of sensor noise, and the machine
+        then rejected the very product it had been taught on.
+        """
+        f = self._frame()
+        if f is None:
+            raise RuntimeError("no frames from the camera")
+        win = self.roi.crop(to_gray(f))
+        m = metrics(win)
+        if m["edge_pct"] < inspect_core.MIN_EDGE_PCT or float(win.std()) < inspect_core.MIN_TEMPLATE_STD:
+            raise TeachError(
+                "Nothing readable in the window",
+                "Point the read window at the printed code, focus the lens and "
+                "add light, then try again.",
+                {"edge_pct": round(m["edge_pct"], 3), "std": round(float(win.std()), 1)})
+
+    def _save_samples(self):
+        """Keep the frames that were taught from, so a bad teach is explainable."""
+        try:
+            if SAMPLES.exists():
+                shutil.rmtree(SAMPLES)
+            SAMPLES.mkdir(parents=True, exist_ok=True)
+            for i, f in enumerate(self.samples):
+                cv2.imwrite(str(SAMPLES / f"sample{i:02d}.jpg"), f)
+                cv2.imwrite(str(SAMPLES / f"window{i:02d}.png"),
+                            self.roi.crop(to_gray(f)))
+        except Exception as exc:                       # never fail a teach on this
+            print(f"[teach] could not save samples: {exc}", flush=True)
+
     def _teach(self):
+        self._preflight()
         self._learn_empty()
 
         def got(shot):
@@ -171,6 +221,7 @@ class Session(threading.Thread):
             return
 
         self._set("teaching", "Learning", "Building the reference", 0.98)
+        self._save_samples()
         g = teach(self.samples, roi=self.roi, product=self.product or "product",
                   recipe=self.recipe or "recipe", expected=self.expected)
         path = save(g)
