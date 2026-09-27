@@ -615,7 +615,10 @@ poll(); setInterval(poll,2000);
 # product.
 ROI_FILE = pathlib.Path(__file__).resolve().parent / "config" / "roi.json"
 ROI_DEFAULT = {"rx": 0.28, "ry": 0.42, "rw": 0.44, "rh": 0.20,
-               "gx": 0.28, "gy": 0.22, "gw": 0.44, "gh": 0.56}
+               "gx": 0.28, "gy": 0.22, "gw": 0.44, "gh": 0.56,
+               # How far the code must be turned to read upright. A pouch laid
+               # flat on a belt presents its code sideways.
+               "rotate": 0}
 
 
 def roi_get():
@@ -633,7 +636,7 @@ def roi_set(params):
         if v is None:
             continue
         try:
-            cur[k] = min(max(float(v), 0.0), 1.0)
+            cur[k] = float(v) % 360 if k == "rotate" else min(max(float(v), 0.0), 1.0)
         except ValueError:
             pass
     # Keep the box on screen and big enough to hold a code.
@@ -737,6 +740,7 @@ def session_start(mode, params):
     cfg = roi_get()
     roi = Roi(f("rx", cfg["rx"]), f("ry", cfg["ry"]), f("rw", cfg["rw"]), f("rh", cfg["rh"]))
     gate = Gate(f("gx", cfg["gx"]), f("gy", cfg["gy"]), f("gw", cfg["gw"]), f("gh", cfg["gh"]))
+    rotate = int(f("rotate", cfg.get("rotate", 0)))
 
     with _session_lock:
         if _session is not None and _session.is_alive():
@@ -746,7 +750,8 @@ def session_start(mode, params):
             product=params.get("product") or (golden.product if golden else ""),
             recipe=params.get("recipe") or (golden.recipe if golden else ""),
             expected=params.get("expected") or (golden.expected if golden else ""),
-            samples=int(f("samples", 8)), golden=golden, roi=roi, gate=gate)
+            samples=int(f("samples", 8)), golden=golden, roi=roi, gate=gate,
+            rotate=rotate)
         _session = sess
     sess.start()
     return sess

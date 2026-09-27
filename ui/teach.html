@@ -80,6 +80,26 @@
   .log .t{font:400 11px var(--mono);color:var(--ink-faint)}
   .empty{color:var(--ink-dim);font-size:13px;padding:12px 4px;}
 
+  /* Batch verification - the thing the machine is actually for. Given its own
+     card, in type big enough to read from across the stand. */
+  .ocr{border-left:5px solid var(--ink-faint);}
+  .ocr.ok{border-left-color:var(--ok)} .ocr.no{border-left-color:var(--fail)}
+  .ocr .lab{font:600 10.5px/1 var(--mono);letter-spacing:.14em;text-transform:uppercase;
+            color:var(--ink-dim);margin-bottom:11px;display:flex;justify-content:space-between;align-items:center}
+  .ocr .pill{font:700 10px/1 var(--mono);letter-spacing:.08em;padding:4px 8px;border-radius:4px;
+             background:var(--sunk);color:var(--ink-dim)}
+  .ocr.ok .pill{background:var(--ok-soft);color:var(--ok)}
+  .ocr.no .pill{background:var(--fail-soft);color:var(--fail)}
+  .ocr .pair{display:grid;grid-template-columns:62px 1fr;gap:5px 10px;align-items:baseline}
+  .ocr .pair s{text-decoration:none;font:600 10px/1.5 var(--mono);letter-spacing:.09em;
+               text-transform:uppercase;color:var(--ink-faint)}
+  .ocr .pair b{font:600 15px/1.35 var(--mono);word-break:break-all;font-weight:600}
+  .ocr .pair b.got{color:var(--ok)} .ocr .pair b.bad{color:var(--fail)}
+  .ocr .flds{margin-top:11px;padding-top:10px;border-top:1px solid var(--line-soft);
+             display:flex;gap:7px;flex-wrap:wrap}
+  .ocr .f{font:600 11px/1 var(--mono);padding:5px 8px;border-radius:4px;background:var(--sunk);color:var(--ink)}
+  .ocr .f i{font-style:normal;color:var(--ink-faint);margin-right:5px}
+
   .meta{display:flex;gap:14px;font:400 11.5px var(--mono);color:var(--ink-faint);flex-wrap:wrap;}
   @media (max-width:1100px){ .work{grid-template-columns:1fr} }
 </style>
@@ -132,11 +152,24 @@
 
     <div class="btns">
       <button id="barea">Move read window</button>
+      <button id="brot">Rotate 0&deg;</button>
+    </div>
+    <div class="btns">
       <button class="pri" id="bteach">Teach good product</button>
     </div>
     <div class="btns">
       <button class="go" id="bverify" disabled>Verify</button>
       <button id="bstop" disabled>Stop</button>
+    </div>
+
+    <div class="card ocr" id="ocr">
+      <div class="lab"><span>Batch verification &middot; OCR</span>
+        <span class="pill" id="ocrPill">idle</span></div>
+      <div class="pair">
+        <s>Expect</s><b id="ocrExp">not taught yet</b>
+        <s>Read</s><b id="ocrGot">&mdash;</b>
+      </div>
+      <div class="flds" id="ocrFlds"></div>
     </div>
 
     <div class="log" id="log"><div class="empty">Verdicts will appear here.</div></div>
@@ -179,7 +212,9 @@
     gateBox.style.width = (R.gw*100)+'%';gateBox.style.height = (R.gh*100)+'%';
   }
   fetch(CAM + '/roi/get', {cache:'no-store'}).then(function(r){return r.json();})
-    .then(function(d){ R = d; paint(); }).catch(function(){ paint(); });
+    .then(function(d){ R = d; paint();
+      $('brot').textContent = 'Rotate ' + (R.rotate||0) + '\u00b0'; })
+    .catch(function(){ paint(); });
 
   function clamp(v,lo,hi){ return v<lo?lo:v>hi?hi:v; }
   function pt(e){
@@ -227,6 +262,15 @@
   window.addEventListener('touchmove', move, {passive:false});
   window.addEventListener('mouseup', up);
   window.addEventListener('touchend', up);
+
+  // The pack lies sideways on the belt, so the code has to be turned upright
+  // before OCR can read it. Four taps cover every presentation.
+  $('brot').onclick = function(){
+    R.rotate = ((R.rotate || 0) + 90) % 360;
+    this.textContent = 'Rotate ' + R.rotate + '\u00b0';
+    var q = Object.keys(R).map(function(k){ return k+'='+R[k]; }).join('&');
+    fetch(CAM + '/roi/set?' + q, {cache:'no-store'}).catch(function(){});
+  };
 
   $('barea').onclick = function(){
     editing = !editing;
@@ -312,11 +356,37 @@
       $('bverify').disabled = running;
     }
 
+    // ---- batch verification card
+    var exp = (s.expected || (s.result && s.result.expected) || '').replace(/\n/g, '  ');
+    $('ocrExp').textContent = exp || 'not taught yet';
+    var last = s.verdicts && s.verdicts.length ? s.verdicts[s.verdicts.length-1] : null;
+    if (last && last.read) {
+      var good = last.ocr_ratio == null || last.ocr_ratio >= 0.85;
+      $('ocr').className = 'card ocr ' + (good ? 'ok' : 'no');
+      $('ocrPill').textContent = (last.ocr_ratio != null)
+        ? (Math.round(last.ocr_ratio*100) + '% match' + (last.ocr_conf ? ' \u00b7 conf ' + Math.round(last.ocr_conf) : ''))
+        : 'read';
+      $('ocrGot').textContent = String(last.read).replace(/\n/g,'  ');
+      $('ocrGot').className = good ? 'got' : 'bad';
+      var f = last.fields || {}, chips = [];
+      if (f.lot)  chips.push('<span class="f"><i>LOT</i>' + esc(f.lot) + '</span>');
+      if (f.time) chips.push('<span class="f"><i>TIME</i>' + esc(f.time) + '</span>');
+      (f.dates || []).forEach(function(d){ chips.push('<span class="f"><i>DATE</i>' + esc(d) + '</span>'); });
+      if (f.mrp)  chips.push('<span class="f"><i>MRP</i>' + esc(f.mrp) + '</span>');
+      $('ocrFlds').innerHTML = chips.join('');
+    } else if (s.result && s.result.ocr_agreement != null && !last) {
+      $('ocr').className = 'card ocr ok';
+      $('ocrPill').textContent = 'taught \u00b7 ' + Math.round(s.result.ocr_agreement*100) + '% agreement';
+      $('ocrGot').textContent = '\u2014';
+      $('ocrGot').className = '';
+      $('ocrFlds').innerHTML = '';
+    }
+
     if (s.verdicts && s.verdicts.length) {
       var rows = s.verdicts.slice().reverse().map(function(v){
         return '<div class="row"><span class="v ' + (v.ok?'p':'f') + '">' +
                (v.ok?'PASS':'FAIL') + '</span><span class="why">' +
-               esc(v.ok ? ('match ' + v.match) : v.reasons.join('; ')) +
+               esc(v.ok ? ((v.read ? String(v.read).replace(/\n/g,' ').slice(0,48) : 'match ' + v.match)) : v.reasons.join('; ')) +
                '</span><span class="t">' + esc(v.at) + '</span></div>';
       }).join('');
       if (rows !== seen) { $('log').innerHTML = rows; seen = rows; }

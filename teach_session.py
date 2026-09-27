@@ -47,7 +47,8 @@ class Session(threading.Thread):
     """One teach or verify run. Poll `state()` for everything the page needs."""
 
     def __init__(self, get_frame, mode="teach", product="", recipe="",
-                 expected="", samples=8, golden=None, roi=None, gate=None):
+                 expected="", samples=8, golden=None, roi=None, gate=None,
+                 rotate=0):
         super().__init__(daemon=True)
         self.get_frame = get_frame
         self.mode = mode
@@ -57,6 +58,7 @@ class Session(threading.Thread):
         self.want = max(inspect_core.MIN_SAMPLES, int(samples))
         self.golden = golden
         self.roi = roi or Roi()
+        self.rotate = int(rotate)
         self.trig = SoftwareTrigger(gate=gate or Gate())
 
         self.lock = threading.Lock()
@@ -91,7 +93,7 @@ class Session(threading.Thread):
                 "elapsed": round(time.time() - self.started, 1),
                 "detail": dict(self.detail),
                 "product": self.product, "recipe": self.recipe,
-                "expected": self.expected,
+                "expected": self.golden.expected if self.golden else self.expected,
                 "verdicts": self.verdicts[-8:],
             }
         t = self.trig
@@ -223,12 +225,15 @@ class Session(threading.Thread):
         self._set("teaching", "Learning", "Building the reference", 0.98)
         self._save_samples()
         g = teach(self.samples, roi=self.roi, product=self.product or "product",
-                  recipe=self.recipe or "recipe", expected=self.expected)
+                  recipe=self.recipe or "recipe", expected=self.expected,
+                  rotate=self.rotate, search_margin=0.15)
         path = save(g)
         self.golden = g
         self.result = {
             "saved": path.name, "samples": g.samples,
             "expected": g.expected, "max_offset": g.max_offset,
+            "ocr_conf": g.ocr_conf, "ocr_agreement": g.ocr_agreement,
+            "rotate": g.rotate,
             "limits": {k: v for k, v in g.limits.items()},
             "mean": {k: (round(v, 4) if isinstance(v, float) else v)
                      for k, v in g.mean.items()},
@@ -245,10 +250,14 @@ class Session(threading.Thread):
             key = "pass" if v.ok else "fail"
             self.counts[key] += 1
             with self.lock:
+                o = v.ocr or {}
                 self.verdicts.append({
                     "n": shot["index"], "ok": v.ok,
                     "reasons": v.reasons[:3], "ms": v.ms,
                     "match": round(v.measured.get("match", 0), 4),
+                    "read": o.get("read", o.get("text", "")),
+                    "ocr_ratio": o.get("ratio"), "ocr_conf": o.get("conf"),
+                    "fields": o.get("fields", {}),
                     "at": time.strftime("%H:%M:%S"),
                 })
             return True

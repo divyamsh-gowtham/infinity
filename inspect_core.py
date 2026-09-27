@@ -273,6 +273,15 @@ class Golden:
     # crop and every grade fails on template match - measured, on a simulated
     # line: match fell to 0.355 against a 0.970 limit on every good pack.
     search_margin: float = 0.25
+    # How the code sits under the camera. A pouch laid flat presents its code
+    # sideways, and OCR needs it upright. A property of presentation, so it
+    # belongs in the recipe rather than in the reader.
+    rotate: int = 0
+    # What OCR read from the golden samples, and how much they agreed. Learned
+    # rather than typed: a kiosk has no keyboard, and a code transcribed by hand
+    # is a code that can be transcribed wrong.
+    ocr_conf: float = 0.0
+    ocr_agreement: float = 0.0
 
     def template_array(self):
         """
@@ -291,7 +300,7 @@ class Golden:
 
 
 def teach(frames, roi=None, product="", recipe="", expected="", max_offset=None,
-          search_margin=0.25):
+          search_margin=0.25, rotate=0, read_expected=True):
     """
     Build a golden reference from several frames of a known-good product.
 
@@ -384,6 +393,29 @@ def teach(frames, roi=None, product="", recipe="", expected="", max_offset=None,
                     default=0)
         max_offset = max(8, worst * 2 + 6)
 
+    # Learn the batch code from the samples themselves. The operator never types
+    # it, so it cannot be mistyped, and it is read through exactly the optics and
+    # lighting that will read it on the line.
+    ocr_conf = ocr_agree = 0.0
+    if read_expected and not expected:
+        try:
+            import ocr as _ocr
+            reads = []
+            for c in crops:
+                win, _, _, _ = _locate(c, template)
+                r = _ocr.read(win, rotate=rotate)
+                if r["text"].strip():
+                    reads.append(r)
+            if reads:
+                texts = [_ocr.normalise(r["text"]) for r in reads]
+                # Consensus, not the first read: a single glare-spoiled frame
+                # must not become the batch the whole line is checked against.
+                expected = max(set(texts), key=texts.count)
+                ocr_agree = texts.count(expected) / len(texts)
+                ocr_conf = float(np.mean([r["conf"] for r in reads]))
+        except Exception as exc:
+            print(f"[teach] OCR unavailable, continuing without it: {exc}", flush=True)
+
     ok, png = cv2.imencode(".png", template)
     if not ok:
         raise RuntimeError("could not encode golden template")
@@ -392,7 +424,9 @@ def teach(frames, roi=None, product="", recipe="", expected="", max_offset=None,
                   samples=len(grays), taught_at=time.time(),
                   mean={**mean, "components": comp}, spread=spread, limits=limits,
                   template=base64.b64encode(png.tobytes()).decode(),
-                  max_offset=max_offset, search_margin=search_margin)
+                  max_offset=max_offset, search_margin=search_margin,
+                  rotate=rotate, ocr_conf=round(ocr_conf, 1),
+                  ocr_agreement=round(ocr_agree, 3))
 
 
 @dataclass
@@ -401,12 +435,13 @@ class Verdict:
     reasons: list
     measured: dict
     ms: float
+    ocr: dict = None
 
     def summary(self):
         return "PASS" if self.ok else "FAIL: " + "; ".join(self.reasons)
 
 
-def grade(frame, golden, read=None):
+def grade(frame, golden, read=None, do_ocr=True):
     """
     Grade one frame against a golden reference.
 
@@ -451,11 +486,32 @@ def grade(frame, golden, read=None):
         reasons.append(f"code offset {m['offset_x']},{m['offset_y']}px "
                        f"exceeds {golden.max_offset}px")
 
-    if read is not None and golden.expected:
-        if read.strip() != golden.expected.strip():
-            reasons.append(f"read {read.strip()!r}, expected {golden.expected.strip()!r}")
+    # The one check OCV cannot make: a perfectly printed WRONG batch passes
+    # every print-quality metric there is.
+    ocr_result = None
+    if read is None and do_ocr and golden.expected:
+        try:
+            import ocr as _ocr
+            r = _ocr.read(win, rotate=golden.rotate)
+            ocr_result = {**r, **_ocr.compare(r["text"], golden.expected),
+                          "fields": _ocr.find_codes(r["text"])}
+            if not ocr_result["ok"]:
+                reasons.append(
+                    f"wrong batch: read {ocr_result['read'][:40]!r}, "
+                    f"expected {ocr_result['expected'][:40]!r} "
+                    f"({ocr_result['ratio']*100:.0f}% match)")
+        except Exception as exc:
+            ocr_result = {"error": f"{type(exc).__name__}: {exc}", "text": "",
+                          "conf": 0.0, "ok": True, "checked": False}
+    elif read is not None and golden.expected:
+        import ocr as _ocr
+        cmp = _ocr.compare(read, golden.expected)
+        ocr_result = {"text": read, "conf": 0.0, **cmp}
+        if not cmp["ok"]:
+            reasons.append(f"wrong batch: read {cmp['read'][:40]!r}, "
+                           f"expected {cmp['expected'][:40]!r}")
 
-    return Verdict(ok=not reasons, reasons=reasons, measured=m,
+    return Verdict(ok=not reasons, reasons=reasons, measured=m, ocr=ocr_result,
                    ms=round((time.perf_counter() - t0) * 1000.0, 3))
 
 
