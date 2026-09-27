@@ -30,6 +30,7 @@ in hardware - while the CSI Arducam's 10-bit Bayer is converted here.
 
 import json
 import os
+import re
 import pathlib
 import subprocess
 import threading
@@ -497,26 +498,6 @@ def camera_list():
     return out
 
 
-def resolve(key):
-    """?cam= accepts an index, or a substring of a camera id or name."""
-    cams = registry()
-    if not cams:
-        return None
-    if key in (None, ""):
-        return cams[0]
-    k = str(key).strip()
-    if k.isdigit():
-        # A numeric key is ONLY ever an index. Falling through to substring
-        # matching meant "1" matched a camera whose serial contained a 1, so
-        # asking for a camera that did not exist silently served a different
-        # one's frames - the worst possible failure on an inspection station.
-        i = int(k)
-        return cams[i] if 0 <= i < len(cams) else None
-    kl = k.lower()
-    for c in cams:
-        if kl in (c.cid + " " + c.name + " " + c.node).lower():
-            return c
-    return None
 
 
 def supervisor():
@@ -660,14 +641,7 @@ def roi_probe(key, r):
     failed, and nothing in the pipeline said so. Edge density is the honest test:
     a printed code puts edges in the window; a blank surface does not.
     """
-    cam, cid = resolve_slot(key)
-    raw = None
-    if cam is not None:
-        got = cam.wait_frame(-1, timeout=1.5)
-        if got:
-            raw = got[0]
-    if raw is None:
-        raw = last_good(cid)
+    raw = live_jpeg(key, timeout=1.5)
     if raw is None:
         return {"ok": False, "error": "no frame"}
 
@@ -707,16 +681,43 @@ _session = None
 _session_lock = threading.Lock()
 
 
+def live_jpeg(key, timeout=1.0):
+    """
+    Newest REAL frame for a slot, or its last good one, or None.
+
+    Never the "NO SIGNAL" placeholder. A worker whose camera has dropped
+    publishes that placeholder through the same channel as real frames, so
+    taking wait_frame's result at face value handed a dark synthetic image to
+    the trigger - which saw it as a transit and taught it as a sample.
+    """
+    cam, cid = resolve_slot(key)
+    if cam is not None and cam.online:
+        got = cam.wait_frame(-1, timeout=timeout)
+        if got and cam.online:
+            return got[0]
+    return last_good(cid)
+
+
 def _frame_getter(key):
-    """Newest JPEG for a camera slot, falling back to its last good frame."""
-    def get():
-        cam, cid = resolve_slot(key)
-        if cam is not None:
-            got = cam.wait_frame(-1, timeout=1.0)
-            if got:
-                return got[0]
-        return last_good(cid)
-    return get
+    """Frame source for a session: real frames only."""
+    return lambda: live_jpeg(key)
+
+
+_SAFE_ID = re.compile(r"[^A-Za-z0-9_.-]")
+
+
+def safe_id(value):
+    """
+    An identifier that is safe to use as part of a filename.
+
+    Product and recipe ids come straight off the query string and become paths
+    under recipes/, and this service listens on 0.0.0.0. Unfiltered, a request
+    for recipe=../config/roi.json read outside the directory and
+    product=../../tmp/x wrote outside it.
+    """
+    v = _SAFE_ID.sub("", value or "")
+    v = v.strip(".")
+    return v[:80]
 
 
 def session_start(mode, params):
@@ -725,11 +726,16 @@ def session_start(mode, params):
     from inspect_core import Roi, load, RECIPES
     from trigger import Gate
 
+    params = dict(params)
+    for k in ("product", "recipe"):
+        if params.get(k):
+            params[k] = safe_id(params[k])
+
     golden = None
     if mode == "verify":
         name = params.get("recipe") or ""
-        path = RECIPES / name if name else None
-        if path is None or not path.exists():
+        path = (RECIPES / name).resolve() if name else None
+        if path is None or not path.exists() or path.parent != RECIPES.resolve():
             raise FileNotFoundError(f"no such recipe: {name!r}")
         golden = load(path)
 
@@ -743,6 +749,22 @@ def session_start(mode, params):
     roi = Roi(f("rx", cfg["rx"]), f("ry", cfg["ry"]), f("rw", cfg["rw"]), f("rh", cfg["rh"]))
     gate = Gate(f("gx", cfg["gx"]), f("gy", cfg["gy"]), f("gw", cfg["gw"]), f("gh", cfg["gh"]))
     rotate = int(f("rotate", cfg.get("rotate", 0)))
+    relearn = params.get("relearn") == "1"
+
+    # The recipe's own batch-match threshold, from the catalogue.
+    ocr_min = None
+    try:
+        cat = json.loads(CATALOGUE.read_text())
+        for prod in cat.get("products", []):
+            want_p = golden.product if golden else params.get("product")
+            want_r = golden.recipe if golden else params.get("recipe")
+            if prod.get("id") != want_p:
+                continue
+            for rec in prod.get("recipes", []):
+                if rec.get("id") == want_r:
+                    ocr_min = rec.get("min_ocv_score")
+    except (OSError, ValueError):
+        pass
 
     with _session_lock:
         if _session is not None and _session.is_alive():
@@ -753,7 +775,20 @@ def session_start(mode, params):
             recipe=params.get("recipe") or (golden.recipe if golden else ""),
             expected=params.get("expected") or (golden.expected if golden else ""),
             samples=int(f("samples", 8)), golden=golden, roi=roi, gate=gate,
-            rotate=rotate)
+            rotate=rotate, relearn=relearn, ocr_min_ratio=ocr_min)
+        _session = sess
+    sess.start()
+    return sess
+
+
+def session_learn(cam_key):
+    """Relearn the empty field on demand: after moving the camera or changing the belt."""
+    global _session
+    import teach_session
+    with _session_lock:
+        if _session is not None and _session.is_alive():
+            _session.stop()
+        sess = teach_session.Session(_frame_getter(cam_key), mode="learn", relearn=True)
         _session = sess
     sess.start()
     return sess
@@ -818,14 +853,7 @@ def product_list():
 
 def detect_code(key):
     """Find the printed code in the live frame, for one-tap setup."""
-    cam, cid = resolve_slot(key)
-    raw = None
-    if cam is not None:
-        got = cam.wait_frame(-1, timeout=2.0)
-        if got:
-            raw = got[0]
-    if raw is None:
-        raw = last_good(cid)
+    raw = live_jpeg(key, timeout=2.0)
     if raw is None:
         return {"ok": False, "error": "no frame"}
     img = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
@@ -950,16 +978,9 @@ class Handler(BaseHTTPRequestHandler):
             self._send(body.encode(), "application/json")
 
         elif path == "/snapshot.jpg":
-            cam, cid = resolve_slot(self._param("cam"))
-            jpg = None
-            if cam is not None:
-                # Short timeout: the panel polls this on a 60ms tick, so
-                # blocking for the old 10s default stalled the whole tile.
-                got = cam.wait_frame(-1, timeout=1.5)
-                if got:
-                    jpg = got[0]
-            if jpg is None:
-                jpg = last_good(cid)
+            # Short timeout: the panel polls this on a 60ms tick, so blocking
+            # for the old 10s default stalled the whole tile.
+            jpg = live_jpeg(self._param("cam"), timeout=1.5)
             if jpg is None:
                 self._send(_offline_frame("NO CAMERA", "nothing attached"), "image/jpeg")
                 return
@@ -991,8 +1012,14 @@ class Handler(BaseHTTPRequestHandler):
                     if jpg is None:
                         jpg = last_good(cid)
                         if jpg is None:
-                            continue
-                        time.sleep(1.0 / TARGET_FPS)
+                            # Nothing at all: send the placeholder at 2 fps.
+                            # `continue` here spun a thread at 100% and, with
+                            # nothing ever written, never learned the browser
+                            # had gone.
+                            jpg = _offline_frame("NO SIGNAL", "camera not responding")
+                            time.sleep(0.5)
+                        else:
+                            time.sleep(1.0 / TARGET_FPS)
                     self.wfile.write(b"--FRAME\r\nContent-Type: image/jpeg\r\n")
                     self.wfile.write(b"Content-Length: %d\r\n\r\n" % len(jpg))
                     self.wfile.write(jpg)
@@ -1037,7 +1064,7 @@ class Handler(BaseHTTPRequestHandler):
         elif path in ("/teach/start", "/verify/start"):
             mode = "teach" if path == "/teach/start" else "verify"
             params = {k: self._param(k) for k in
-                      ("cam", "product", "recipe", "expected", "samples",
+                      ("cam", "product", "recipe", "expected", "samples", "relearn",
                        "rx", "ry", "rw", "rh", "gx", "gy", "gw", "gh")}
             try:
                 session_start(mode, params)
@@ -1045,6 +1072,15 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as exc:
                 body = json.dumps({"ok": False,
                                    "error": f"{type(exc).__name__}: {exc}"})
+            self._send(body.encode(), "application/json")
+
+        elif path == "/trigger/learn":
+            # Runs as a tiny session so the panel shows the same countdown.
+            try:
+                session_learn(self._param("cam"))
+                body = json.dumps({"ok": True})
+            except Exception as exc:
+                body = json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"})
             self._send(body.encode(), "application/json")
 
         elif path == "/teach/state":

@@ -126,7 +126,17 @@ def build_engine(onnx, out=None, fp16=True, workspace_mb=2048, shapes=None):
     copy from another board. Build once at install, cache in models/.
     """
     onnx = pathlib.Path(onnx)
-    out = pathlib.Path(out) if out else MODELS / (onnx.stem + ".engine")
+    if out is None:
+        # The TensorRT version is part of the filename: an engine is only valid
+        # for the version that built it, and an mtime check alone returned a
+        # stale engine after a JetPack upgrade and then failed to deserialize.
+        try:
+            import tensorrt as _trt
+            ver = _trt.__version__.replace(".", "_")
+        except Exception:
+            ver = "unknown"
+        out = MODELS / f"{onnx.stem}.trt{ver}.engine"
+    out = pathlib.Path(out)
     out.parent.mkdir(parents=True, exist_ok=True)
     if out.exists() and out.stat().st_mtime >= onnx.stat().st_mtime:
         return out                                  # cached and not stale

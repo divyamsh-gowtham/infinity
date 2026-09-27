@@ -157,7 +157,7 @@ def _code_score(text):
     return score, f
 
 
-def find_code(frame, margin=0.18, use_ocr=True, max_candidates=4):
+def find_code(frame, margin=0.18, use_ocr=True, max_candidates=3):
     """
     Locate the printed code.
 
@@ -167,8 +167,9 @@ def find_code(frame, margin=0.18, use_ocr=True, max_candidates=4):
     pick can be understood rather than guessed at.
 
     With `use_ocr`, candidate panels are read and ranked by whether they contain
-    code-shaped fields. This runs once at setup, not per pack, so the few
-    hundred milliseconds it costs are free.
+    code-shaped fields. Each candidate is read in all four orientations, so this
+    is up to 12 Tesseract runs: measured 6 s on the real pack. It runs once at
+    setup, never per pack, which is why that is acceptable.
     """
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
     H, W = gray.shape

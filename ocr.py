@@ -17,6 +17,7 @@ wrong date passes every print-quality metric there is.
     m = compare(r["text"], "623304515A 10:20 B")
 """
 
+import difflib
 import re
 import subprocess
 import tempfile
@@ -124,25 +125,67 @@ def normalise(s):
 
 def similarity(a, b):
     """Character agreement 0..1, order-sensitive, no external dependency."""
-    import difflib
     return difflib.SequenceMatcher(None, normalise(a), normalise(b)).ratio()
 
 
-def compare(read_text, expected, min_ratio=0.85):
+# Tokens shorter than this are ignored by the per-token test. They carry too
+# little information to identify a batch and are the ones OCR merges.
+MIN_TOKEN_LEN = 4
+
+
+def compare(read_text, expected, min_ratio=0.85, min_token=0.88):
     """
     Does the read match the batch we are meant to be running?
 
-    Not an exact-match test. A single character misread by OCR on a glossy pouch
-    would otherwise reject a perfectly good pack, so the decision is on overall
-    agreement, and the ratio is reported so an operator can see how close it was.
+    Two tests, because whole-string similarity alone is not safe here. A date of
+    26SEP26 against an expected 27SEP26 differs by one character in one token,
+    but the tokens that DO match dilute it to 0.917 overall - comfortably above
+    any sane whole-string threshold. A wrong date would be accepted, which is
+    the single worst thing this machine could do.
+
+    So the string must agree overall AND its worst-matching token must agree.
+    Per-token comparison does not dilute: 26SEP26 against 27SEP26 scores 0.857
+    on its own and is rejected.
+
+    It is still not exact matching. OCR on a glossy pouch misreads the odd
+    character, and demanding equality would reject good packs all shift.
     """
     if not expected:
-        return {"checked": False, "ok": True, "ratio": 1.0,
+        return {"checked": False, "ok": True, "ratio": 1.0, "worst_token": 1.0,
                 "read": normalise(read_text), "expected": ""}
-    ratio = similarity(read_text, expected)
-    return {"checked": True, "ok": ratio >= min_ratio, "ratio": round(ratio, 3),
-            "read": normalise(read_text), "expected": normalise(expected),
-            "min_ratio": min_ratio}
+
+    a, b = normalise(read_text), normalise(expected)
+    ratio = difflib.SequenceMatcher(None, a, b).ratio()
+
+    # Worst SIGNIFICANT token. Short fragments are excluded because OCR merges
+    # and splits them freely - measured, "10:20 B" came back as "10:208", which
+    # left the taught token "B" with no counterpart at all and scored 0.000 on a
+    # perfectly good pack. A field long enough to identify a batch is long
+    # enough to survive tokenisation.
+    ta, tb = a.split(), b.split()
+    joined = a.replace(" ", "")
+    worst, culprit = 1.0, ""
+    if not ta:
+        worst, culprit = 0.0, "(nothing read)"
+    else:
+        for tok in tb:
+            if len(tok) < MIN_TOKEN_LEN:
+                continue
+            best = max((difflib.SequenceMatcher(None, tok, x).ratio() for x in ta),
+                       default=0.0)
+            # Also try against the whitespace-stripped whole, so a token that OCR
+            # merged into its neighbour is still found rather than scoring zero.
+            m = difflib.SequenceMatcher(None, tok, joined)
+            blk = m.find_longest_match(0, len(tok), 0, len(joined))
+            if blk.size:
+                best = max(best, blk.size / float(len(tok)))
+            if best < worst:
+                worst, culprit = best, tok
+    ok = ratio >= min_ratio and worst >= min_token
+    return {"checked": True, "ok": ok, "ratio": round(ratio, 3),
+            "worst_token": round(worst, 3), "worst_field": culprit,
+            "read": a, "expected": b,
+            "min_ratio": min_ratio, "min_token": min_token}
 
 
 def find_codes(text):

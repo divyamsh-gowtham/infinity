@@ -390,7 +390,7 @@
       $('ocrExp').textContent=exp||'not taught';
       var last=s.verdicts&&s.verdicts.length?s.verdicts[s.verdicts.length-1]:null;
       if(last&&last.read){
-        var ok=last.ocr_ratio==null||last.ocr_ratio>=0.85;
+        var ok=(last.ocr_ok!=null)?last.ocr_ok:(last.ocr_ratio==null||last.ok);
         $('ocr').className='card ocr '+(ok?'ok':'no');
         $('ocrPill').textContent=(last.ocr_ratio!=null)?
           (Math.round(last.ocr_ratio*100)+'% match'):'read';

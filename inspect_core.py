@@ -148,13 +148,15 @@ def _locate(search, template):
     th, tw = template.shape[:2]
     sh, sw = search.shape[:2]
     if th > sh or tw > sw:
-        return search, 0.0, 0, 0
+        return search, 0.0, 0, 0, (0, 0, sw, sh)
     res = cv2.matchTemplate(search, template, cv2.TM_CCOEFF_NORMED)
     _, peak, _, loc = cv2.minMaxLoc(res)
     x, y = loc
     win = search[y:y + th, x:x + tw]
-    # Offset from where the code sat when taught, which is the centre.
-    return win, float(peak), int(x - (sw - tw) // 2), int(y - (sh - th) // 2)
+    # Offset from where the code sat when taught, which is the centre. `at` is
+    # the position within the search region, which the caller turns into frame
+    # coordinates so the panel can draw a box on the code it actually read.
+    return win, float(peak), int(x - (sw - tw) // 2), int(y - (sh - th) // 2), (x, y, tw, th)
 
 
 def to_gray(frame):
@@ -282,6 +284,10 @@ class Golden:
     # is a code that can be transcribed wrong.
     ocr_conf: float = 0.0
     ocr_agreement: float = 0.0
+    # Batch-match thresholds, per recipe. The catalogue carries min_ocv_score
+    # for each recipe; hardcoding these in the reader ignored it.
+    ocr_min_ratio: float = 0.85
+    ocr_min_token: float = 0.88
 
     def template_array(self):
         """
@@ -300,7 +306,8 @@ class Golden:
 
 
 def teach(frames, roi=None, product="", recipe="", expected="", max_offset=None,
-          search_margin=0.25, rotate=0, read_expected=True):
+          search_margin=0.25, rotate=0, read_expected=True, ocr_min_ratio=None,
+          ocr_min_token=None):
     """
     Build a golden reference from several frames of a known-good product.
 
@@ -347,7 +354,7 @@ def teach(frames, roi=None, product="", recipe="", expected="", max_offset=None,
     # the ORIGINAL crop, then measure the window it lands on.
     rows = []
     for c in crops:
-        win, peak, dx, dy = _locate(c, template)
+        win, peak, dx, dy, _at = _locate(c, template)
         m = metrics(win)
         m["match"], m["offset_x"], m["offset_y"] = peak, dx, dy
         rows.append(m)
@@ -402,16 +409,26 @@ def teach(frames, roi=None, product="", recipe="", expected="", max_offset=None,
             import ocr as _ocr
             reads = []
             for c in crops:
-                win, _, _, _ = _locate(c, template)
+                win, _, _, _, _at = _locate(c, template)
                 r = _ocr.read(win, rotate=rotate)
                 if r["text"].strip():
                     reads.append(r)
             if reads:
                 texts = [_ocr.normalise(r["text"]) for r in reads]
-                # Consensus, not the first read: a single glare-spoiled frame
-                # must not become the batch the whole line is checked against.
-                expected = max(set(texts), key=texts.count)
-                ocr_agree = texts.count(expected) / len(texts)
+                # The MEDOID: the read most similar to all the others. Picking
+                # the most frequent identical string was fragile - with OCR
+                # noise every read differs by a character, so each appeared
+                # once and an arbitrary one won with 1-of-8 agreement. The
+                # medoid is stable under exactly that kind of noise, and a
+                # single glare-spoiled frame cannot become the batch the whole
+                # line is checked against.
+                n = len(texts)
+                sims = [[_ocr.similarity(texts[i], texts[j]) for j in range(n)]
+                        for i in range(n)]
+                avg = [sum(row) / n for row in sims]
+                best = max(range(n), key=lambda i: avg[i])
+                expected = texts[best]
+                ocr_agree = avg[best]
                 ocr_conf = float(np.mean([r["conf"] for r in reads]))
         except Exception as exc:
             print(f"[teach] OCR unavailable, continuing without it: {exc}", flush=True)
@@ -426,7 +443,9 @@ def teach(frames, roi=None, product="", recipe="", expected="", max_offset=None,
                   template=base64.b64encode(png.tobytes()).decode(),
                   max_offset=max_offset, search_margin=search_margin,
                   rotate=rotate, ocr_conf=round(ocr_conf, 1),
-                  ocr_agreement=round(ocr_agree, 3))
+                  ocr_agreement=round(ocr_agree, 3),
+                  ocr_min_ratio=float(ocr_min_ratio) if ocr_min_ratio else 0.85,
+                  ocr_min_token=float(ocr_min_token) if ocr_min_token else 0.88)
 
 
 @dataclass
@@ -436,6 +455,7 @@ class Verdict:
     measured: dict
     ms: float
     ocr: dict = None
+    found: dict = None
 
     def summary(self):
         return "PASS" if self.ok else "FAIL: " + "; ".join(self.reasons)
@@ -455,9 +475,19 @@ def grade(frame, golden, read=None, do_ocr=True):
     tmpl = golden.template_array()
     if tmpl is None:
         raise ValueError("golden has no template")
-    win, peak, dx, dy = _locate(search, tmpl)
+    win, peak, dx, dy, at = _locate(search, tmpl)
     m = metrics(win)
     m["match"], m["offset_x"], m["offset_y"] = peak, dx, dy
+
+    # Where the code was found, in frame coordinates and normalised, so the
+    # panel can draw a box around what it actually read rather than around
+    # where it was told to look.
+    fh, fw = gray.shape[:2]
+    sx0, sy0, _sx1, _sy1 = golden.roi.pixels(gray.shape)
+    bx, by, bw, bh = at
+    found = {"x": round((sx0 + bx) / fw, 4), "y": round((sy0 + by) / fh, 4),
+             "w": round(bw / fw, 4), "h": round(bh / fh, 4),
+             "px": [int(sx0 + bx), int(sy0 + by), int(bw), int(bh)]}
 
     reasons = []
     labels = {
@@ -493,7 +523,9 @@ def grade(frame, golden, read=None, do_ocr=True):
         try:
             import ocr as _ocr
             r = _ocr.read(win, rotate=golden.rotate)
-            ocr_result = {**r, **_ocr.compare(r["text"], golden.expected),
+            ocr_result = {**r, **_ocr.compare(r["text"], golden.expected,
+                                              min_ratio=golden.ocr_min_ratio,
+                                              min_token=golden.ocr_min_token),
                           "fields": _ocr.find_codes(r["text"])}
             if not ocr_result["ok"]:
                 reasons.append(
@@ -501,17 +533,24 @@ def grade(frame, golden, read=None, do_ocr=True):
                     f"expected {ocr_result['expected'][:40]!r} "
                     f"({ocr_result['ratio']*100:.0f}% match)")
         except Exception as exc:
+            # Fail CLOSED. Returning ok=True here let a broken reader wave
+            # through every wrong-batch pack with no visible warning - the
+            # single outcome this machine exists to prevent. A pack the batch
+            # check could not run on is rejected, and the reason says why.
             ocr_result = {"error": f"{type(exc).__name__}: {exc}", "text": "",
-                          "conf": 0.0, "ok": True, "checked": False}
+                          "conf": 0.0, "ok": False, "checked": False}
+            reasons.append(f"batch check unavailable: {type(exc).__name__}")
     elif read is not None and golden.expected:
         import ocr as _ocr
-        cmp = _ocr.compare(read, golden.expected)
+        cmp = _ocr.compare(read, golden.expected, min_ratio=golden.ocr_min_ratio,
+                           min_token=golden.ocr_min_token)
         ocr_result = {"text": read, "conf": 0.0, **cmp}
         if not cmp["ok"]:
             reasons.append(f"wrong batch: read {cmp['read'][:40]!r}, "
                            f"expected {cmp['expected'][:40]!r}")
 
     return Verdict(ok=not reasons, reasons=reasons, measured=m, ocr=ocr_result,
+                   found=found,
                    ms=round((time.perf_counter() - t0) * 1000.0, 3))
 
 

@@ -46,6 +46,7 @@ costs no memory.
             verdict = grade(shot["frame"], golden)
 """
 
+import pathlib
 import time
 from dataclasses import dataclass, field
 
@@ -144,6 +145,29 @@ class SoftwareTrigger:
             raise ValueError("frames differ in size")
         self.ref = np.median(np.stack(work), axis=0).astype(np.float32)
         return self.ref
+
+    def save_reference(self, path):
+        """Persist the learned empty field so the next session needs no clear belt."""
+        if self.ref is None:
+            return False
+        path = pathlib.Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        return bool(cv2.imwrite(str(path), np.clip(self.ref, 0, 255).astype(np.uint8)))
+
+    def load_reference(self, path):
+        """
+        Reuse a previously learned empty field.
+
+        Learning it needs 8 seconds of clear belt, which a running line never
+        offers - at 30 ppm a pack arrives every 2 s - so relearning at the start
+        of every session either blocks the operator or bakes product into the
+        background. Learn once, keep it, relearn only on request.
+        """
+        img = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
+        if img is None:
+            return False
+        self.ref = img.astype(np.float32)
+        return True
 
     def presence(self, frame):
         """
