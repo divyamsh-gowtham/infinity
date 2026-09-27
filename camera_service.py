@@ -15,6 +15,7 @@ in hardware - while the CSI Arducam's 10-bit Bayer is converted here.
     /status?cam=<i>             is that camera live, at what rate
     /snapshot.jpg?cam=<i>       single frame
     /stream.mjpg?cam=<i>        live MJPEG
+    /gpu                        inference engine health (GPU, TensorRT, engines)
 
 `cam` accepts an index into /cameras, or a substring of a camera's id or name.
 """
@@ -480,6 +481,60 @@ poll(); setInterval(poll,2000);
 </script>"""
 
 
+# --------------------------------------------------------------------------- gpu
+# The HMI needs to show whether the inference engine is actually up, and an
+# operator needs to see that without SSH. Kept here rather than in gpu.py so a
+# missing or broken TensorRT can never stop cameras from streaming: the import
+# is lazy and every failure becomes a reported string.
+_GPU = {"probed": False, "data": None}
+_GPU_LOCK = threading.Lock()
+
+GPU_DEVFREQ = "/sys/class/devfreq/17000000.gpu"
+GPU_LOAD = "/sys/devices/platform/gpu.0/load"
+
+
+def _read_int(path):
+    try:
+        with open(path) as fh:
+            return int(fh.read().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def gpu_status():
+    """
+    Inference-engine health. The static half (device count, TensorRT version,
+    which engines are built) is probed once - enumerating CUDA is slow enough
+    to notice on a 2s HMI poll. Clock and load are read fresh every call, since
+    they are two sysfs reads and they are the half that actually changes.
+    """
+    with _GPU_LOCK:
+        if not _GPU["probed"]:
+            d = {"available": False, "devices": 0, "trt": "", "engines": [], "error": ""}
+            try:
+                import gpu as _g
+                d["devices"] = _g.cuda().device_count()
+                d["available"] = d["devices"] > 0
+                import tensorrt as trt
+                d["trt"] = trt.__version__
+                d["engines"] = sorted(q.name for q in _g.MODELS.glob("*.engine"))
+            except Exception as exc:
+                d["error"] = f"{type(exc).__name__}: {exc}"
+            _GPU.update(probed=True, data=d)
+        out = dict(_GPU["data"])
+
+    mhz = _read_int(f"{GPU_DEVFREQ}/cur_freq")
+    out["clock_mhz"] = mhz // 1000000 if mhz else None
+    load = _read_int(GPU_LOAD)
+    # Tegra reports load in per-mille, not percent.
+    out["load_pct"] = round(load / 10.0, 1) if load is not None else None
+    # No DLA and no PVA on this module - both are `disabled` in the device
+    # tree - so the GPU is the only accelerator there is. Stated explicitly
+    # because every Orin NX/AGX example assumes a DLA to offload to.
+    out["dla_cores"] = 0
+    return out
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -551,6 +606,9 @@ class Handler(BaseHTTPRequestHandler):
                     self.wfile.write(b"\r\n")
             except (BrokenPipeError, ConnectionResetError):
                 pass
+
+        elif path == "/gpu":
+            self._send(json.dumps(gpu_status()).encode(), "application/json")
 
         elif path == "/":
             self._send(PAGE, "text/html; charset=utf-8")

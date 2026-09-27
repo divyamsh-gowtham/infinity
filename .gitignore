@@ -2,3 +2,8 @@ __pycache__/
 *.pyc
 *.log
 kiosk.log
+
+# TensorRT engines are tied to the TensorRT version AND the GPU architecture.
+# They are a build artifact of this appliance, rebuilt by gpu.build_engine()
+# on first run - never something to commit or copy between boards.
+models/*.engine
