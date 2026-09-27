@@ -20,12 +20,15 @@ in hardware - while the CSI Arducam's 10-bit Bayer is converted here.
     /teach/start?...            begin a teach session; /teach/state to poll it
     /verify/start?recipe=...    grade every product that passes
     /teach/stop                 end either
+    /roi/get, /roi/set?rx=..     the inspection window, set from the panel
+    /roi/probe                   is there anything readable in that window right now
 
 `cam` accepts an index into /cameras, or a substring of a camera's id or name.
 """
 
 import json
 import os
+import pathlib
 import subprocess
 import threading
 import time
@@ -605,6 +608,93 @@ poll(); setInterval(poll,2000);
 </script>"""
 
 
+# ------------------------------------------------------------------ roi config
+# The inspection window is set on the panel by dragging it over the live view,
+# so it has to outlive the page and the service. Kept as a file rather than in
+# the recipe because it is a property of how the camera is mounted, not of the
+# product.
+ROI_FILE = pathlib.Path(__file__).resolve().parent / "config" / "roi.json"
+ROI_DEFAULT = {"rx": 0.28, "ry": 0.42, "rw": 0.44, "rh": 0.20,
+               "gx": 0.28, "gy": 0.22, "gw": 0.44, "gh": 0.56}
+
+
+def roi_get():
+    try:
+        d = json.loads(ROI_FILE.read_text())
+        return {k: float(d.get(k, v)) for k, v in ROI_DEFAULT.items()}
+    except (OSError, ValueError, TypeError):
+        return dict(ROI_DEFAULT)
+
+
+def roi_set(params):
+    cur = roi_get()
+    for k in ROI_DEFAULT:
+        v = params.get(k)
+        if v is None:
+            continue
+        try:
+            cur[k] = min(max(float(v), 0.0), 1.0)
+        except ValueError:
+            pass
+    # Keep the box on screen and big enough to hold a code.
+    cur["rw"] = min(max(cur["rw"], 0.06), 1.0 - cur["rx"])
+    cur["rh"] = min(max(cur["rh"], 0.04), 1.0 - cur["ry"])
+    cur["gw"] = min(max(cur["gw"], 0.06), 1.0 - cur["gx"])
+    cur["gh"] = min(max(cur["gh"], 0.04), 1.0 - cur["gy"])
+    ROI_FILE.parent.mkdir(parents=True, exist_ok=True)
+    ROI_FILE.write_text(json.dumps(cur, indent=1))
+    return cur
+
+
+def roi_probe(key, r):
+    """
+    Is there anything readable inside the window, right now?
+
+    This exists because a whole teach session was run against a camera pointed
+    at a blank table. Every threshold came out of noise, every good product
+    failed, and nothing in the pipeline said so. Edge density is the honest test:
+    a printed code puts edges in the window; a blank surface does not.
+    """
+    cam, cid = resolve_slot(key)
+    raw = None
+    if cam is not None:
+        got = cam.wait_frame(-1, timeout=1.5)
+        if got:
+            raw = got[0]
+    if raw is None:
+        raw = last_good(cid)
+    if raw is None:
+        return {"ok": False, "error": "no frame"}
+
+    img = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_GRAYSCALE)
+    if img is None:
+        return {"ok": False, "error": "undecodable frame"}
+    h, w = img.shape
+    x0, y0 = int(r["rx"] * w), int(r["ry"] * h)
+    x1, y1 = int((r["rx"] + r["rw"]) * w), int((r["ry"] + r["rh"]) * h)
+    if x1 - x0 < 8 or y1 - y0 < 8:
+        return {"ok": False, "error": "window too small"}
+    win = img[y0:y1, x0:x1]
+
+    edges = cv2.Canny(win, 50, 150)
+    edge_pct = 100.0 * float((edges > 0).sum()) / edges.size
+    lap = float(cv2.Laplacian(win, cv2.CV_64F).var())
+    std = float(win.std())
+
+    # Thresholds from the measured blank-table case: edge 0.00%, laplacian 4.3,
+    # std 13.3. Anything at that level cannot be taught from.
+    if edge_pct < 0.15 or lap < 20:
+        verdict, advice = "featureless", "Nothing to read here - aim or focus the camera, or move the window onto the code"
+    elif edge_pct < 0.8 or lap < 120:
+        verdict, advice = "weak", "Some detail, but faint - check focus and lighting"
+    else:
+        verdict, advice = "good", "Readable detail in the window"
+    return {"ok": True, "verdict": verdict, "advice": advice,
+            "edge_pct": round(edge_pct, 3), "laplacian": round(lap, 1),
+            "std": round(std, 1), "mean": round(float(win.mean()), 1),
+            "px": [x1 - x0, y1 - y0], "frame": [w, h]}
+
+
 # ------------------------------------------------------------------- sessions
 # One teach-or-verify session at a time. The HMI drives it and polls
 # /teach/state; nothing about the sequence lives in the page.
@@ -644,8 +734,9 @@ def session_start(mode, params):
         except ValueError:
             return default
 
-    roi = Roi(f("rx", 0.28), f("ry", 0.42), f("rw", 0.44), f("rh", 0.20))
-    gate = Gate(f("gx", 0.28), f("gy", 0.22), f("gw", 0.44), f("gh", 0.56))
+    cfg = roi_get()
+    roi = Roi(f("rx", cfg["rx"]), f("ry", cfg["ry"]), f("rw", cfg["rw"]), f("rh", cfg["rh"]))
+    gate = Gate(f("gx", cfg["gx"]), f("gy", cfg["gy"]), f("gw", cfg["gw"]), f("gh", cfg["gh"]))
 
     with _session_lock:
         if _session is not None and _session.is_alive():
@@ -827,6 +918,25 @@ class Handler(BaseHTTPRequestHandler):
                     self.wfile.write(b"\r\n")
             except (BrokenPipeError, ConnectionResetError):
                 pass
+
+        elif path == "/roi/get":
+            self._send(json.dumps(roi_get()).encode(), "application/json")
+
+        elif path == "/roi/set":
+            params = {k: self._param(k) for k in ROI_DEFAULT}
+            self._send(json.dumps(roi_set(params)).encode(), "application/json")
+
+        elif path == "/roi/probe":
+            params = {k: self._param(k) for k in ROI_DEFAULT}
+            r = roi_get()
+            for k, v in params.items():
+                if v is not None:
+                    try:
+                        r[k] = float(v)
+                    except ValueError:
+                        pass
+            self._send(json.dumps(roi_probe(self._param("cam"), r)).encode(),
+                       "application/json")
 
         elif path == "/recipes":
             self._send(json.dumps(recipe_list()).encode(), "application/json")

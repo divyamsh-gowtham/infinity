@@ -12,3 +12,4 @@ models/*.engine
 # They are site data, not source - a recipe from another unit would carry the
 # wrong thresholds. Back them up; do not commit them.
 recipes/*.json
+config/roi.json
