@@ -16,6 +16,8 @@ in hardware - while the CSI Arducam's 10-bit Bayer is converted here.
     /snapshot.jpg?cam=<i>       single frame
     /stream.mjpg?cam=<i>        live MJPEG
     /gpu                        inference engine health (GPU, TensorRT, engines)
+    /products                   catalogue, with which recipes are taught
+    /detect                     find the printed code in the live frame
     /recipes                    taught recipes on this machine
     /teach/start?...            begin a teach session; /teach/state to poll it
     /verify/start?recipe=...    grade every product that passes
@@ -767,6 +769,80 @@ def session_state():
     return sess.state()
 
 
+CATALOGUE = pathlib.Path(__file__).resolve().parent / "ui" / "data" / "products.json"
+
+
+def _taught_index():
+    """Taught goldens, keyed product/recipe, so the catalogue can show status."""
+    from inspect_core import RECIPES
+    out = {}
+    for q in RECIPES.glob("*.json"):
+        try:
+            d = json.loads(q.read_text())
+        except (OSError, ValueError):
+            continue
+        out[(d.get("product", ""), d.get("recipe", ""))] = {
+            "file": q.name, "samples": d.get("samples", 0),
+            "expected": d.get("expected", ""), "taught_at": d.get("taught_at", 0),
+            "rotate": d.get("rotate", 0), "roi": d.get("roi", {}),
+            "ocr_agreement": d.get("ocr_agreement", 0),
+        }
+    return out
+
+
+def product_list():
+    """
+    The catalogue, each recipe marked with whether it has been taught.
+
+    Teaching is per product AND per recipe: a batch code is a property of the
+    run, not of the product, so one pack can have several taught batches and the
+    operator has to say which one is on the line right now. Without that the
+    machine cannot tell a wrong batch from a right one - which is the entire
+    point of it.
+    """
+    try:
+        cat = json.loads(CATALOGUE.read_text())
+    except (OSError, ValueError) as exc:
+        return {"products": [], "error": str(exc)}
+    idx = _taught_index()
+    for prod in cat.get("products", []):
+        pid = prod.get("id", "")
+        for rec in prod.get("recipes", []):
+            t = idx.get((pid, rec.get("id", "")))
+            rec["taught"] = bool(t)
+            rec["golden"] = t or {}
+        prod["taught_count"] = sum(1 for r in prod.get("recipes", []) if r["taught"])
+    return {"products": cat.get("products", []),
+            "taught_total": len(idx)}
+
+
+def detect_code(key):
+    """Find the printed code in the live frame, for one-tap setup."""
+    cam, cid = resolve_slot(key)
+    raw = None
+    if cam is not None:
+        got = cam.wait_frame(-1, timeout=2.0)
+        if got:
+            raw = got[0]
+    if raw is None:
+        raw = last_good(cid)
+    if raw is None:
+        return {"ok": False, "error": "no frame"}
+    img = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
+    if img is None:
+        return {"ok": False, "error": "undecodable frame"}
+    try:
+        import autoroi
+        box = autoroi.find_code(img)
+    except Exception as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+    if not box:
+        return {"ok": False, "error": "no printed code found - is the product in view?"}
+    box.update(autoroi.suggest_gate(box))
+    box["ok"] = True
+    return box
+
+
 def recipe_list():
     from inspect_core import RECIPES
     out = []
@@ -942,6 +1018,18 @@ class Handler(BaseHTTPRequestHandler):
                         pass
             self._send(json.dumps(roi_probe(self._param("cam"), r)).encode(),
                        "application/json")
+
+        elif path == "/products":
+            self._send(json.dumps(product_list()).encode(), "application/json")
+
+        elif path == "/detect":
+            d = detect_code(self._param("cam"))
+            if d.get("ok") and self._param("apply") == "1":
+                # One tap: find it, and adopt it as the live window.
+                d["applied"] = roi_set({k: d[k] for k in
+                                        ("rx", "ry", "rw", "rh", "gx", "gy", "gw", "gh")}
+                                       | {"rotate": d.get("suggest_rotate", 0)})
+            self._send(json.dumps(d).encode(), "application/json")
 
         elif path == "/recipes":
             self._send(json.dumps(recipe_list()).encode(), "application/json")
