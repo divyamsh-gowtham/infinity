@@ -741,6 +741,30 @@ class Handler(BaseHTTPRequestHandler):
             except (BrokenPipeError, ConnectionResetError):
                 pass
 
+        elif path == "/slots":
+            # Why a tile went blank, without guessing: what slots exist, which
+            # have a live worker, and how stale each held frame is.
+            live = {c.cid: c for c in registry()}
+            now = time.time()
+            rows = []
+            for i, e in enumerate(roster_slots()):
+                with _last_good_lock:
+                    jpg, ts = _last_good.get(e["cid"], (None, 0.0))
+                w = live.get(e["cid"])
+                rows.append({
+                    "slot": i, "id": e["cid"], "name": e["name"],
+                    "worker": w.node if w else None,
+                    "worker_alive": bool(w and w.is_alive()),
+                    "worker_has_frame": bool(w and w.jpg is not None),
+                    "held_frame": jpg is not None,
+                    "held_age_s": round(now - ts, 2) if ts else None,
+                    "would_serve": ("live" if w and w.jpg is not None else
+                                    "held" if last_good(e["cid"]) is not None
+                                    else "PLACEHOLDER"),
+                    "slot_age_s": round(now - e["seen"], 2),
+                })
+            self._send(json.dumps(rows).encode(), "application/json")
+
         elif path == "/gpu":
             self._send(json.dumps(gpu_status()).encode(), "application/json")
 
