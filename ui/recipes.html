@@ -229,8 +229,7 @@
   });
   document.getElementById('btnLoad').addEventListener('click', function(){
     if (!selRcp) return;
-    location.href = 'run.html?product=' + encodeURIComponent(prod.id) +
-                    '&recipe='  + encodeURIComponent(selRcp.id);
+    /* inspection screen not installed */
   });
   document.getElementById('sheet').addEventListener('click', function(){
     this.classList.remove('on');

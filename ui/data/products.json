@@ -1,5 +1,5 @@
 {
- "_note": "Catalogue. Recipes are per BATCH: a batch code belongs to the run, not the product, so one pack carries several taught batches and the operator picks which is on the line. Teach Mode writes the golden.",
+ "_note": "Product and recipe catalogue for the display.",
  "products": [
   {
    "id": "PRD-1001",
