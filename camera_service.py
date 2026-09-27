@@ -37,6 +37,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 # CSI camera on the Tegra capture interface is invisible there. by-path covers
 # both, and for USB it encodes the physical port, which is what an inspection
 # station wants anyway - camera 1 stays the one in port 1.
+# A UVC camera that browns out re-enumerates with a NEW /dev/videoN every few
+# seconds. Slots are therefore keyed on the stable camera id and outlive the
+# node churn: the panel must not blank a tile because a number changed.
+LAST_GOOD_HOLD = 10.0              # serve the last frame this long into a gap
+ROSTER_TTL = 60.0                  # then forget the slot entirely
+
 BY_PATH = "/dev/v4l/by-path"
 BY_ID = "/dev/v4l/by-id"
 PORT = 8080
@@ -143,6 +149,8 @@ class Camera(threading.Thread):
             self.fps = fps
             self.stamp = time.time()
             self.cond.notify_all()
+        if online and jpg is not None:
+            remember(self.cid, jpg)
 
     def status(self):
         with self.cond:
@@ -364,13 +372,119 @@ class Camera(threading.Thread):
 
 
 # ------------------------------------------------------------------ registry
-_cams = []                                   # list[Camera], index == ?cam=N
+_cams = []                                   # list[Camera], live workers only
 _cams_lock = threading.Lock()
+
+# Stable camera slots. ?cam=N indexes THIS, not the live worker list, so a
+# camera keeps its slot - and its tile on the panel - across a re-enumeration.
+_roster = []                                 # [{cid, name, seen}]
+_roster_lock = threading.Lock()
+_last_good = {}                              # cid -> (jpg, stamp)
+_last_good_lock = threading.Lock()
+
+
+def remember(cid, jpg):
+    """Keep the newest good frame per camera, to cover a reconnect gap."""
+    with _last_good_lock:
+        _last_good[cid] = (jpg, time.time())
+
+
+def last_good(cid, max_age=LAST_GOOD_HOLD):
+    """
+    The most recent frame from this camera, if it is recent enough to still
+    represent reality. Past max_age a held frame would be a lie - an operator
+    must not be shown a stale image of a line that has moved on.
+    """
+    if not cid:
+        return None
+    with _last_good_lock:
+        jpg, ts = _last_good.get(cid, (None, 0.0))
+    return jpg if jpg is not None and (time.time() - ts) <= max_age else None
+
+
+def touch_roster(cams):
+    """Record every live camera's slot, and drop slots long since gone."""
+    now = time.time()
+    with _roster_lock:
+        known = {e["cid"]: e for e in _roster}
+        for c in cams:
+            if c.cid in known:
+                known[c.cid]["seen"] = now
+                known[c.cid]["name"] = c.name
+            else:
+                _roster.append({"cid": c.cid, "name": c.name, "seen": now})
+        _roster[:] = [e for e in _roster if now - e["seen"] <= ROSTER_TTL]
+        return [e["cid"] for e in _roster]
+
+
+def roster_slots():
+    with _roster_lock:
+        return [dict(e) for e in _roster]
 
 
 def registry():
     with _cams_lock:
         return list(_cams)
+
+
+def resolve_slot(key):
+    """
+    Map ?cam= to (live Camera or None, stable camera id or None).
+
+    Returning only the Camera was not enough: while a camera re-enumerates it
+    is briefly absent from the worker list, and the caller still needs its id
+    so it can serve that camera's last good frame instead of a placeholder.
+    """
+    cams = registry()
+    live = {c.cid: c for c in cams}
+    slots = [e["cid"] for e in roster_slots()]
+
+    if key in (None, ""):
+        if slots:
+            return live.get(slots[0]), slots[0]
+        return (cams[0], cams[0].cid) if cams else (None, None)
+
+    k = str(key).strip()
+    if k.isdigit():
+        i = int(k)
+        if 0 <= i < len(slots):
+            return live.get(slots[i]), slots[i]
+        return (None, None)
+
+    kl = k.lower()
+    for c in cams:
+        if kl in (c.cid + " " + c.name + " " + c.node).lower():
+            return c, c.cid
+    for cid in slots:
+        if kl in cid.lower():
+            return live.get(cid), cid
+    return None, None
+
+
+def camera_list():
+    """
+    One entry per stable slot, in slot order - including a camera that is
+    mid-reconnect. The HMI keys its tiles on this, so entries must not come
+    and go every few seconds or it rebuilds them and the panel blinks.
+    """
+    live = {c.cid: c for c in registry()}
+    now = time.time()
+    out = []
+    for e in roster_slots():
+        c = live.get(e["cid"])
+        if c is not None:
+            out.append(c.status())
+            continue
+        with _last_good_lock:
+            _, ts = _last_good.get(e["cid"], (None, 0.0))
+        gap = (now - ts) if ts else None
+        out.append({
+            "name": e["name"], "id": e["cid"], "node": "", "online": False,
+            "fps": 0.0, "age": round(gap, 1) if gap is not None else None,
+            "error": "reconnecting" if gap is not None and gap <= LAST_GOOD_HOLD
+                     else "no signal",
+        })
+    return out
 
 
 def resolve(key):
@@ -414,7 +528,12 @@ def supervisor():
                 if c not in alive:
                     c.stop_flag = True
                     print("[camera] removed %s" % c.node, flush=True)
-            _cams = sorted(alive, key=lambda c: c.node)
+            # Ordered by slot, not by node name: sorting on "/dev/videoN" as a
+            # string put video34 before video9, so indices - and therefore the
+            # panel's tiles - silently swapped cameras as nodes climbed.
+            order = touch_roster(alive)
+            _cams = sorted(alive, key=lambda c: order.index(c.cid)
+                           if c.cid in order else len(order))
 
         # A blocking read cannot be interrupted from here, so a stalled capture
         # is cleared by killing its child; the worker then reopens the device.
@@ -562,30 +681,35 @@ class Handler(BaseHTTPRequestHandler):
         path = self.path.split("?")[0]
 
         if path == "/cameras":
-            self._send(json.dumps([c.status() for c in registry()]).encode(),
-                       "application/json")
+            self._send(json.dumps(camera_list()).encode(), "application/json")
 
         elif path == "/status":
-            cam = resolve(self._param("cam"))
+            cam, _cid = resolve_slot(self._param("cam"))
             body = json.dumps(cam.status() if cam else
                               {"online": False, "error": "no camera detected",
                                "fps": 0.0, "age": None, "name": "", "node": ""})
             self._send(body.encode(), "application/json")
 
         elif path == "/snapshot.jpg":
-            cam = resolve(self._param("cam"))
-            if cam is None:
+            cam, cid = resolve_slot(self._param("cam"))
+            jpg = None
+            if cam is not None:
+                # Short timeout: the panel polls this on a 60ms tick, so
+                # blocking for the old 10s default stalled the whole tile.
+                got = cam.wait_frame(-1, timeout=1.5)
+                if got:
+                    jpg = got[0]
+            if jpg is None:
+                jpg = last_good(cid)
+            if jpg is None:
                 self._send(_offline_frame("NO CAMERA", "nothing attached"), "image/jpeg")
                 return
-            got = cam.wait_frame(-1)
-            if not got:
-                self.send_error(503, "no frame yet")
-                return
-            self._send(got[0], "image/jpeg")
+            self._send(jpg, "image/jpeg")
 
         elif path == "/stream.mjpg":
-            cam = resolve(self._param("cam"))
-            if cam is None:
+            key = self._param("cam")
+            cam, cid = resolve_slot(key)
+            if cam is None and last_good(cid) is None:
                 self._send(_offline_frame("NO CAMERA", "nothing attached"), "image/jpeg")
                 return
             self.send_response(200)
@@ -596,10 +720,20 @@ class Handler(BaseHTTPRequestHandler):
             seq = -1
             try:
                 while True:
-                    got = cam.wait_frame(seq)
-                    if not got:
-                        continue
-                    jpg, seq = got
+                    # Re-resolved every frame: the worker object is replaced
+                    # when the device re-enumerates, and holding the old one
+                    # would block here until the 10s timeout.
+                    cam, cid = resolve_slot(key)
+                    jpg = None
+                    if cam is not None:
+                        got = cam.wait_frame(seq, timeout=1.0)
+                        if got:
+                            jpg, seq = got
+                    if jpg is None:
+                        jpg = last_good(cid)
+                        if jpg is None:
+                            continue
+                        time.sleep(1.0 / TARGET_FPS)
                     self.wfile.write(b"--FRAME\r\nContent-Type: image/jpeg\r\n")
                     self.wfile.write(b"Content-Length: %d\r\n\r\n" % len(jpg))
                     self.wfile.write(jpg)

@@ -271,7 +271,12 @@
     fetch(CAM + '/cameras', {cache:'no-store'})
       .then(function(r){ return r.json(); })
       .then(function(cams){
-        var sig = cams.map(function(c){ return c.node; }).join(',');
+        // Keyed on the stable camera id, NOT the device node. A UVC camera
+        // that browns out comes back as a new /dev/videoN every few seconds,
+        // and keying on the node rebuilt every tile that often - each fresh
+        // <img> paints black until its first frame lands, so the whole panel
+        // blinked. The id survives re-enumeration, so nothing is rebuilt.
+        var sig = cams.map(function(c){ return c.id; }).join(',');
         if (sig !== known){ known = sig; buildFeeds(cams); }
 
         cams.forEach(function(c, i){
