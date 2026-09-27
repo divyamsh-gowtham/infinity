@@ -1,0 +1,349 @@
+#!/usr/bin/env python3
+"""
+ProInspect inspection core: Teach Mode and OCV grading.
+
+Named inspect_core rather than inspect because `inspect` is a Python standard
+library module and shadowing it breaks pdb, dataclasses and traceback printing
+in ways that are miserable to debug.
+
+The verdict is decided by OCV, not by OCR. OCR reads an unknown string and you
+have to trust it; OCV compares against a golden sample that the operator taught
+on this machine, under this lighting, with this lens. That is a much easier
+problem, it runs in single-digit milliseconds, and - the part that matters on a
+factory floor - when it rejects a pack you can show exactly which number failed
+and by how much. OCR still runs, but only to display what was read and to
+handle products nobody taught.
+
+Thresholds are derived from the spread actually observed while teaching, never
+guessed. A metric whose taught spread is tiny still gets a floor on its
+tolerance: teaching from ten near-identical frames gives a standard deviation
+near zero, and a threshold built straight from that would fail every real pack.
+
+    golden = teach(frames, roi)          # list of grayscale frames
+    result = grade(frame, golden)        # -> Verdict
+"""
+
+import base64
+import json
+import pathlib
+import time
+from dataclasses import dataclass, field, asdict
+
+import cv2
+import numpy as np
+
+RECIPES = pathlib.Path(__file__).resolve().parent / "recipes"
+
+# How many standard deviations of the taught spread to allow before failing.
+# 4 sigma is deliberately generous: a false reject on a good pack costs more
+# operator trust than a missed marginal defect costs in scrap.
+SIGMA = 4.0
+
+# Floors on tolerance, as a fraction of the taught mean. Without these a very
+# consistent golden set produces thresholds tighter than real-world variation.
+MIN_REL_TOL = {
+    "coverage":  0.35,
+    "contrast":  0.25,
+    "sharpness": 0.45,   # sharpness varies most with focus and vibration
+}
+
+# match and ghost are already normalised correlations on 0..1, so a tolerance
+# expressed as a FRACTION of the mean is the wrong model - at a taught mean of
+# 0.9998 a 10% relative band allowed match to fall to 0.90, which let a clear
+# double print through. They get absolute tolerances instead.
+MIN_ABS_TOL = {
+    "match": 0.03,       # a good print sits above 0.97; 0.95 is already wrong
+    "ghost": 0.08,
+}
+
+# Metrics where only an upper bound is a defect. A double print puts MORE
+# structure down, never less.
+UPPER_ONLY = ("ghost",)
+
+MIN_SAMPLES = 5
+
+
+@dataclass
+class Roi:
+    """
+    Region of interest, normalised 0..1.
+
+    Stored normalised so a recipe taught at one resolution still applies after
+    the camera or the served size changes - which it has, more than once.
+    """
+    x: float = 0.30
+    y: float = 0.38
+    w: float = 0.40
+    h: float = 0.24
+
+    def pixels(self, shape):
+        h, w = shape[:2]
+        x0 = max(0, int(self.x * w)); y0 = max(0, int(self.y * h))
+        x1 = min(w, int((self.x + self.w) * w)); y1 = min(h, int((self.y + self.h) * h))
+        if x1 - x0 < 8 or y1 - y0 < 8:
+            raise ValueError(f"ROI degenerate at {w}x{h}: {x0},{y0}..{x1},{y1}")
+        return x0, y0, x1, y1
+
+    def crop(self, frame):
+        x0, y0, x1, y1 = self.pixels(frame.shape)
+        return frame[y0:y1, x0:x1]
+
+
+def to_gray(frame):
+    """Accept colour or mono. OCR and grading never need colour."""
+    if frame.ndim == 3:
+        return cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    return frame
+
+
+def metrics(gray_roi, template=None):
+    """
+    The measurable properties of a printed code, one per defect class.
+
+    Each number here exists because a specific physical defect moves it:
+      coverage   - no code printed at all, or half a code
+      contrast   - faded ink, drying out, low-contrast substrate
+      sharpness  - smeared or dragged print, or the lens drifting out of focus
+      components - broken or missing characters (a snapped stroke splits one)
+      match      - wrong code entirely, or gross print failure
+      ghost      - double print, dragged or repeated impression
+      offset     - the code printed in the wrong place
+    """
+    roi = gray_roi.astype(np.float32)
+
+    # Otsu picks the ink/substrate split per frame, so a lighting change moves
+    # the threshold with it rather than being read as missing ink.
+    blur = cv2.GaussianBlur(gray_roi, (3, 3), 0)
+    thr, binimg = cv2.threshold(blur, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+
+    coverage = float(np.count_nonzero(binimg)) / binimg.size
+
+    # Michelson contrast on percentiles, not min/max: a single hot pixel or one
+    # dead pixel would otherwise define the whole measurement.
+    p5, p95 = np.percentile(roi, [5, 95])
+    contrast = float((p95 - p5) / (p95 + p5)) if (p95 + p5) > 1e-6 else 0.0
+
+    # Variance of the Laplacian, normalised by local contrast so it measures
+    # blur rather than just how dark the crop is.
+    lap = cv2.Laplacian(gray_roi, cv2.CV_64F)
+    denom = max(float(roi.std()), 1.0)
+    sharpness = float(lap.var() / (denom * denom))
+
+    # Characters, roughly. Specks below a floor are sensor noise, not strokes.
+    n, _, stats, _ = cv2.connectedComponentsWithStats(binimg, connectivity=8)
+    floor = max(6, int(0.0004 * binimg.size))
+    components = int(sum(1 for i in range(1, n) if stats[i, cv2.CC_STAT_AREA] >= floor))
+
+    # Secondary self-similarity peak. A double print, or an impression dragged
+    # a few pixels, repeats the same structure nearby; clean print decorrelates
+    # as soon as you shift it. Normalised correlation caught none of this on its
+    # own - a 0.6/0.6 ghost blend still correlated at 0.95 with the golden.
+    h, w = gray_roi.shape
+    ph, pw = max(8, h // 3), max(8, w // 3)
+    cy, cx = (h - ph) // 2, (w - pw) // 2
+    resp = cv2.matchTemplate(gray_roi, gray_roi[cy:cy + ph, cx:cx + pw],
+                             cv2.TM_CCOEFF_NORMED)
+    guard = max(4, min(ph, pw) // 4)
+    resp[max(0, cy - guard):cy + guard + 1, max(0, cx - guard):cx + guard + 1] = -1.0
+    ghost = float(resp.max()) if resp.size else 0.0
+
+    out = {"coverage": coverage, "contrast": contrast,
+           "sharpness": sharpness, "components": components,
+           "ghost": ghost, "match": 1.0, "offset_x": 0, "offset_y": 0}
+
+    if template is not None:
+        t = np.asarray(template, dtype=np.uint8)
+        if t.shape[0] <= gray_roi.shape[0] and t.shape[1] <= gray_roi.shape[1]:
+            res = cv2.matchTemplate(gray_roi, t, cv2.TM_CCOEFF_NORMED)
+            _, peak, _, loc = cv2.minMaxLoc(res)
+            out["match"] = float(peak)
+            # Displacement from where the template sat when taught.
+            out["offset_x"] = int(loc[0] - (gray_roi.shape[1] - t.shape[1]) // 2)
+            out["offset_y"] = int(loc[1] - (gray_roi.shape[0] - t.shape[0]) // 2)
+    return out
+
+
+def _align(crops):
+    """
+    Register crops against the first before averaging them.
+
+    The median of unaligned crops is a smeared template. With only a few pixels
+    of positional jitter the taught match spread grows so wide the band stops
+    meaning anything - measured 0.633 +/- 0.18, giving a band of -0.09..1.36,
+    which no frame could ever fail. Aligning first keeps the template sharp.
+
+    This does not weaken the offset check: matchTemplate reports the correlation
+    at the BEST position, so match stays position-invariant by construction and
+    displacement is reported separately by the offset metric.
+    """
+    ref = crops[0]
+    h, w = ref.shape
+    my, mx = max(4, h // 8), max(4, w // 8)
+    patch = ref[my:h - my, mx:w - mx]
+    out = [ref]
+    for c in crops[1:]:
+        _, _, _, loc = cv2.minMaxLoc(cv2.matchTemplate(c, patch, cv2.TM_CCOEFF_NORMED))
+        dx, dy = loc[0] - mx, loc[1] - my
+        shift = np.float32([[1, 0, -dx], [0, 1, -dy]])
+        out.append(cv2.warpAffine(c, shift, (w, h), flags=cv2.INTER_LINEAR,
+                                  borderMode=cv2.BORDER_REPLICATE))
+    return out
+
+
+@dataclass
+class Golden:
+    """What Teach Mode learned about one product on one recipe."""
+    product: str = ""
+    recipe: str = ""
+    expected: str = ""                    # the code that SHOULD be printed
+    roi: Roi = field(default_factory=Roi)
+    samples: int = 0
+    taught_at: float = 0.0
+    mean: dict = field(default_factory=dict)
+    spread: dict = field(default_factory=dict)
+    limits: dict = field(default_factory=dict)
+    template: str = ""                    # base64 PNG, see below
+    max_offset: int = 12
+
+    def template_array(self):
+        """
+        Decode the stored template.
+
+        Held as a base64 PNG rather than nested JSON lists: a 202x512 template
+        written as lists came to 781 KB per recipe and had to be re-parsed
+        element by element on load. As PNG it is a few KB. On an appliance whose
+        only storage is a microSD card, with one recipe per product per line,
+        that difference decides whether recipes fit.
+        """
+        if not self.template:
+            return None
+        buf = np.frombuffer(base64.b64decode(self.template), np.uint8)
+        return cv2.imdecode(buf, cv2.IMREAD_GRAYSCALE)
+
+
+def teach(frames, roi=None, product="", recipe="", expected="", max_offset=12):
+    """
+    Build a golden reference from several frames of a known-good product.
+
+    Several, not one: a single frame cannot tell you how much a good pack
+    naturally varies, and without that every threshold is a guess. The operator
+    is expected to run a handful of real good packs through.
+    """
+    roi = roi or Roi()
+    grays = [to_gray(f) for f in frames]
+    if len(grays) < MIN_SAMPLES:
+        raise ValueError(f"teach needs at least {MIN_SAMPLES} frames, got {len(grays)}")
+
+    crops = [roi.crop(g) for g in grays]
+    # The median crop is the template: it rejects a frame caught mid-reconnect
+    # or with a transient glare blob, which a mean would blend in instead.
+    shape = crops[0].shape
+    if any(c.shape != shape for c in crops):
+        raise ValueError("frames differ in size - teach on one camera at one resolution")
+    aligned = _align(crops)
+    template = np.median(np.stack(aligned), axis=0).astype(np.uint8)
+
+    rows = [metrics(c, template) for c in aligned]
+    keys = ("coverage", "contrast", "sharpness", "match", "ghost")
+    mean = {k: float(np.mean([r[k] for r in rows])) for k in keys}
+    spread = {k: float(np.std([r[k] for r in rows])) for k in keys}
+    comp = int(np.median([r["components"] for r in rows]))
+
+    limits = {}
+    for k in keys:
+        if k in MIN_ABS_TOL:
+            tol = max(SIGMA * spread[k], MIN_ABS_TOL[k])
+        else:
+            tol = max(SIGMA * spread[k], MIN_REL_TOL[k] * abs(mean[k]))
+        lo = -1.0 if k in UPPER_ONLY else round(mean[k] - tol, 5)
+        limits[k] = {"min": lo, "max": round(mean[k] + tol, 5)}
+    # A band, not an exact count. A connected-component count is only a proxy
+    # for character count: two characters that touch merge into one blob, and a
+    # stroke that sits right on the Otsu threshold splits one into two. Demanding
+    # equality made good frames fail. The taught range, widened by one, keeps the
+    # check meaningful - losing a whole character still trips it.
+    comps = [r["components"] for r in rows]
+    limits["components"] = {"min": max(0, min(comps) - 1), "max": max(comps) + 1}
+
+    ok, png = cv2.imencode(".png", template)
+    if not ok:
+        raise RuntimeError("could not encode golden template")
+
+    return Golden(product=product, recipe=recipe, expected=expected, roi=roi,
+                  samples=len(grays), taught_at=time.time(),
+                  mean={**mean, "components": comp}, spread=spread, limits=limits,
+                  template=base64.b64encode(png.tobytes()).decode(),
+                  max_offset=max_offset)
+
+
+@dataclass
+class Verdict:
+    ok: bool
+    reasons: list
+    measured: dict
+    ms: float
+
+    def summary(self):
+        return "PASS" if self.ok else "FAIL: " + "; ".join(self.reasons)
+
+
+def grade(frame, golden, read=None):
+    """
+    Grade one frame against a golden reference.
+
+    `read` is the string OCR got, if it ran. It is checked against the recipe's
+    expected string, which is the one test OCV alone cannot do: a perfectly
+    printed but wrong date passes every print-quality metric there is.
+    """
+    t0 = time.perf_counter()
+    gray = to_gray(frame)
+    crop = golden.roi.crop(gray)
+    m = metrics(crop, golden.template_array())
+
+    reasons = []
+    labels = {
+        "coverage":  "ink coverage",
+        "contrast":  "contrast",
+        "sharpness": "sharpness",
+        "match":     "template match",
+        "ghost":     "double print / ghosting",
+    }
+    for k, label in labels.items():
+        lim = golden.limits.get(k)
+        if not lim:
+            continue
+        if m[k] < lim["min"]:
+            reasons.append(f"{label} {m[k]:.3f} below {lim['min']:.3f}")
+        elif m[k] > lim["max"]:
+            reasons.append(f"{label} {m[k]:.3f} above {lim['max']:.3f}")
+
+    cl = golden.limits.get("components")
+    if cl and not (cl["min"] <= m["components"] <= cl["max"]):
+        reasons.append(f"character count {m['components']}, expected "
+                       f"{cl['min']}-{cl['max']}")
+
+    if max(abs(m["offset_x"]), abs(m["offset_y"])) > golden.max_offset:
+        reasons.append(f"code offset {m['offset_x']},{m['offset_y']}px "
+                       f"exceeds {golden.max_offset}px")
+
+    if read is not None and golden.expected:
+        if read.strip() != golden.expected.strip():
+            reasons.append(f"read {read.strip()!r}, expected {golden.expected.strip()!r}")
+
+    return Verdict(ok=not reasons, reasons=reasons, measured=m,
+                   ms=round((time.perf_counter() - t0) * 1000.0, 3))
+
+
+# ------------------------------------------------------------------ storage
+def save(golden, path=None):
+    path = pathlib.Path(path) if path else RECIPES / f"{golden.product}__{golden.recipe}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    d = asdict(golden)
+    path.write_text(json.dumps(d, indent=1))
+    return path
+
+
+def load(path):
+    d = json.loads(pathlib.Path(path).read_text())
+    d["roi"] = Roi(**d["roi"])
+    return Golden(**d)
