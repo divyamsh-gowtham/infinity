@@ -89,6 +89,35 @@ class Roi:
         return frame[y0:y1, x0:x1]
 
 
+def _trim(img, margin):
+    """The centred window of `img`, inset by `margin` on each side."""
+    h, w = img.shape[:2]
+    my, mx = int(h * margin), int(w * margin)
+    if h - 2 * my < 8 or w - 2 * mx < 8:
+        return img
+    return img[my:h - my, mx:w - mx]
+
+
+def _locate(search, template):
+    """
+    Find `template` inside `search` and return the aligned window plus offset.
+
+    Locate, then measure. Cropping a fixed rectangle and measuring whatever
+    lands in it only works when the product is always in the same place; with a
+    software trigger it never is.
+    """
+    th, tw = template.shape[:2]
+    sh, sw = search.shape[:2]
+    if th > sh or tw > sw:
+        return search, 0.0, 0, 0
+    res = cv2.matchTemplate(search, template, cv2.TM_CCOEFF_NORMED)
+    _, peak, _, loc = cv2.minMaxLoc(res)
+    x, y = loc
+    win = search[y:y + th, x:x + tw]
+    # Offset from where the code sat when taught, which is the centre.
+    return win, float(peak), int(x - (sw - tw) // 2), int(y - (sh - th) // 2)
+
+
 def to_gray(frame):
     """Accept colour or mono. OCR and grading never need colour."""
     if frame.ndim == 3:
@@ -147,20 +176,9 @@ def metrics(gray_roi, template=None):
     resp[max(0, cy - guard):cy + guard + 1, max(0, cx - guard):cx + guard + 1] = -1.0
     ghost = float(resp.max()) if resp.size else 0.0
 
-    out = {"coverage": coverage, "contrast": contrast,
-           "sharpness": sharpness, "components": components,
-           "ghost": ghost, "match": 1.0, "offset_x": 0, "offset_y": 0}
-
-    if template is not None:
-        t = np.asarray(template, dtype=np.uint8)
-        if t.shape[0] <= gray_roi.shape[0] and t.shape[1] <= gray_roi.shape[1]:
-            res = cv2.matchTemplate(gray_roi, t, cv2.TM_CCOEFF_NORMED)
-            _, peak, _, loc = cv2.minMaxLoc(res)
-            out["match"] = float(peak)
-            # Displacement from where the template sat when taught.
-            out["offset_x"] = int(loc[0] - (gray_roi.shape[1] - t.shape[1]) // 2)
-            out["offset_y"] = int(loc[1] - (gray_roi.shape[0] - t.shape[0]) // 2)
-    return out
+    return {"coverage": coverage, "contrast": contrast,
+            "sharpness": sharpness, "components": components,
+            "ghost": ghost, "match": 1.0, "offset_x": 0, "offset_y": 0}
 
 
 def _align(crops):
@@ -204,6 +222,12 @@ class Golden:
     limits: dict = field(default_factory=dict)
     template: str = ""                    # base64 PNG, see below
     max_offset: int = 12
+    # The template is trimmed inward from the ROI by this fraction on each side,
+    # so at grade time there is room to SEARCH the ROI for it. Without that room
+    # a pack arriving a few millimetres along the belt puts its code outside the
+    # crop and every grade fails on template match - measured, on a simulated
+    # line: match fell to 0.355 against a 0.970 limit on every good pack.
+    search_margin: float = 0.25
 
     def template_array(self):
         """
@@ -221,7 +245,8 @@ class Golden:
         return cv2.imdecode(buf, cv2.IMREAD_GRAYSCALE)
 
 
-def teach(frames, roi=None, product="", recipe="", expected="", max_offset=12):
+def teach(frames, roi=None, product="", recipe="", expected="", max_offset=None,
+          search_margin=0.25):
     """
     Build a golden reference from several frames of a known-good product.
 
@@ -231,6 +256,7 @@ def teach(frames, roi=None, product="", recipe="", expected="", max_offset=12):
     """
     roi = roi or Roi()
     grays = [to_gray(f) for f in frames]
+
     if len(grays) < MIN_SAMPLES:
         raise ValueError(f"teach needs at least {MIN_SAMPLES} frames, got {len(grays)}")
 
@@ -241,9 +267,18 @@ def teach(frames, roi=None, product="", recipe="", expected="", max_offset=12):
     if any(c.shape != shape for c in crops):
         raise ValueError("frames differ in size - teach on one camera at one resolution")
     aligned = _align(crops)
-    template = np.median(np.stack(aligned), axis=0).astype(np.uint8)
+    full = np.median(np.stack(aligned), axis=0).astype(np.uint8)
+    template = _trim(full, search_margin)
 
-    rows = [metrics(c, template) for c in aligned]
+    # Measured on the same window geometry grading will use: the aligned,
+    # trimmed window. Measuring the full ROI here and a trimmed window there
+    # would make every taught threshold subtly wrong.
+    rows = []
+    for c in aligned:
+        win, peak, _, _ = _locate(c, template)
+        m = metrics(win)
+        m["match"] = peak
+        rows.append(m)
     keys = ("coverage", "contrast", "sharpness", "match", "ghost")
     mean = {k: float(np.mean([r[k] for r in rows])) for k in keys}
     spread = {k: float(np.std([r[k] for r in rows])) for k in keys}
@@ -265,6 +300,16 @@ def teach(frames, roi=None, product="", recipe="", expected="", max_offset=12):
     comps = [r["components"] for r in rows]
     limits["components"] = {"min": max(0, min(comps) - 1), "max": max(comps) + 1}
 
+    # Taught from the positional spread actually seen, not derived from the
+    # search range. Those are different quantities: the search range must be
+    # generous enough to FIND the code, while this is a quality limit on where
+    # the code is allowed to be. Teaching through the same trigger path the line
+    # will use is what makes this number meaningful.
+    if max_offset is None:
+        worst = max((max(abs(r["offset_x"]), abs(r["offset_y"])) for r in rows),
+                    default=0)
+        max_offset = max(8, worst * 2 + 6)
+
     ok, png = cv2.imencode(".png", template)
     if not ok:
         raise RuntimeError("could not encode golden template")
@@ -273,7 +318,7 @@ def teach(frames, roi=None, product="", recipe="", expected="", max_offset=12):
                   samples=len(grays), taught_at=time.time(),
                   mean={**mean, "components": comp}, spread=spread, limits=limits,
                   template=base64.b64encode(png.tobytes()).decode(),
-                  max_offset=max_offset)
+                  max_offset=max_offset, search_margin=search_margin)
 
 
 @dataclass
@@ -297,8 +342,13 @@ def grade(frame, golden, read=None):
     """
     t0 = time.perf_counter()
     gray = to_gray(frame)
-    crop = golden.roi.crop(gray)
-    m = metrics(crop, golden.template_array())
+    search = golden.roi.crop(gray)
+    tmpl = golden.template_array()
+    if tmpl is None:
+        raise ValueError("golden has no template")
+    win, peak, dx, dy = _locate(search, tmpl)
+    m = metrics(win)
+    m["match"], m["offset_x"], m["offset_y"] = peak, dx, dy
 
     reasons = []
     labels = {
