@@ -25,8 +25,12 @@ WorkingDirectory=/home/jark/proinspect
 Environment=HOME=/home/jark
 Environment=XDG_RUNTIME_DIR=/run/user/1000
 Environment=GDK_BACKEND=x11
+# Without this the kiosk's stdout is block-buffered behind xinit and its
+# diagnostics never reach the journal.
+Environment=PYTHONUNBUFFERED=1
 # Silence WebKit's compositing warnings on Tegra's driver.
-Environment=WEBKIT_DISABLE_COMPOSITING_MODE=1
+# GPU compositing left on: the HMI animates, and software fallback crawls.
+# Re-add WEBKIT_DISABLE_COMPOSITING_MODE=1 if the Tegra driver misbehaves.
 
 ExecStart=/usr/bin/xinit /home/jark/proinspect/scripts/xinitrc -- :0 vt1 -nolisten tcp -keeptty
 

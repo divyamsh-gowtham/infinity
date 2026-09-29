@@ -1,19 +1,16 @@
 __pycache__/
 *.pyc
 *.log
-kiosk.log
 
-# TensorRT engines are tied to the TensorRT version AND the GPU architecture.
-# They are a build artifact of this appliance, rebuilt by gpu.build_engine()
-# on first run - never something to commit or copy between boards.
-models/*.engine
-
-# Recipes are taught on the machine, against its own camera, lens and lighting.
-# They are site data, not source - a recipe from another unit would carry the
-# wrong thresholds. Back them up; do not commit them.
-recipes/*.json
-config/roi.json
-debug/samples
-
-# Machine-specific: the read window and the learned empty belt. Site data.
+# Site data, learned on this machine against its own camera and belt:
+# gate position, empty-belt reference, run tally, thresholds.
 config/
+
+# Recent pack frames written by the reader for tuning (ring of 6).
+debug/
+
+# TensorRT engines are tied to the TensorRT version and the GPU: built on the
+# box by models/build.sh, never committed. Build logs likewise.
+models/*.engine
+models/build_*.log
+models/build_status.txt

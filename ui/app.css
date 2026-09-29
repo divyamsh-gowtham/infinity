@@ -114,9 +114,6 @@ html.nocursor, html.nocursor *{cursor:none!important}
 .st.ok .d{background:var(--ok)}
 .st.warn .d{background:var(--warn)}
 .st.off .d{background:#9FB0BC}
-/* Opacity only. Animating box-shadow spread here cost ~70% of a core:
-   it repaints an expanding blurred area every frame, and this board has no
-   GPU acceleration. */
 /* No status-dot animation on purpose. Animating box-shadow spread cost ~70%
    of a core here and even a plain opacity pulse cost ~16%: with no GPU every
    frame is a CPU repaint, forever. Liveness is carried by the fps readout and

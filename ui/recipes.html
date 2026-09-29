@@ -146,14 +146,6 @@
   <span class="by">ProInspect Systems &middot; <span id="ver">v0.1.0</span></span>
 </div>
 
-<div class="sheet" id="sheet">
-  <div class="box">
-    <h3 id="sheetTitle">Inspection run</h3>
-    <p id="sheetBody">This screen is not built yet.</p>
-    <div class="k">Touch anywhere to go back</div>
-  </div>
-</div>
-
 <script src="app.js"></script>
 <script>
 (function(){
@@ -193,10 +185,10 @@
         '<span class="id">'+esc(r.id)+'</span></div>' +
         '<div class="sample">'+esc(r.sample)+'</div>' +
         '<div class="facts">' +
-          fact('Printer', r.printer) +
-          fact('Char height', r.char_height_mm + ' mm') +
-          fact('Exposure', r.exposure_us + ' µs') +
-          fact('Min OCV', r.min_ocv_score.toFixed(2)) +
+          fact('Printer', r.printer || '—') +
+          fact('Lines', r.lines != null ? r.lines : '—') +
+          fact('Char height', r.char_height_mm != null ? r.char_height_mm + ' mm' : '—') +
+          fact('Last run', r.last_run || '—') +
         '</div></div>';
     }).join('') + '</div>';
 
@@ -229,12 +221,9 @@
   });
   document.getElementById('btnLoad').addEventListener('click', function(){
     if (!selRcp) return;
-    /* inspection screen not installed */
+    location.href = 'run.html?product=' + encodeURIComponent(prod.id) +
+                    '&recipe=' + encodeURIComponent(selRcp.id);
   });
-  document.getElementById('sheet').addEventListener('click', function(){
-    this.classList.remove('on');
-  });
-
   fetch('data/products.json')
     .then(function(r){ return r.json(); })
     .then(function(d){
