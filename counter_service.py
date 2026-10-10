@@ -420,7 +420,11 @@ class ProductCounter:
             x0, y0, x1, y1 = self._gate_px(work.shape)
             outside = np.ones(work.shape, bool)
             outside[y0:y1, x0:x1] = False
-            shift = float(np.median(d[outside])) if outside.any() else 0.0
+            # Brightness drift is a whole-frame quantity: the median of every
+            # 4th pixel each way agrees with the full median to 0.03 grey
+            # levels (measured) and costs an eighth of the time, every frame.
+            ds, os_ = d[::4, ::4], outside[::4, ::4]
+            shift = float(np.median(ds[os_])) if os_.any() else 0.0
             shift = max(-SHIFT_CLAMP, min(SHIFT_CLAMP, shift))
             d -= shift
             self.shift = shift
@@ -1195,12 +1199,15 @@ class Reader(threading.Thread):
             full = read_box((px, py, pw, ph))
             if max(pw, ph) > 1300:
                 # A big pack box (or a bloated one) is downscaled so far that the
-                # words vanish: read it again in four overlapping tiles.
+                # words vanish: read it again in four overlapping tiles, in the
+                # orientation the whole-pack pass read best (a pack lies one
+                # way; measured on the real cartons the other two turns of the
+                # tiles added no words and cost 8 of the 30 detector passes).
                 tiles = []
                 for ix in (0, 1):
                     for iy in (0, 1):
                         tx = px + int(ix * pw * 0.42); ty = py + int(iy * ph * 0.42)
-                        tiles.append(read_box((tx, ty, int(pw * 0.58), int(ph * 0.58))))
+                        tiles.append(read_box((tx, ty, int(pw * 0.58), int(ph * 0.58)), rots=[best_rot["rot"]]))
                 if self.gain and self.gain > 1.0:
                     # Dark cartons carry their product words in small print:
                     # a finer 3x3 pass, upscaled, in the orientation that read

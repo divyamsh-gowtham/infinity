@@ -247,7 +247,22 @@ class PPOCR:
         img = gpuimg.as_device(img)
         boxes = self.detect(img)[:max_lines]
         t1 = time.time()
-        crops = [rotate_crop(img, b["box"]) for b in boxes]
+        crops, kept = [], []
+        for b in boxes:
+            # A degenerate quad (two corners on top of each other, a 1 px wide
+            # "line") has no text in it and makes NPP's warp refuse the whole
+            # pass; it is dropped here, the pass goes on with the other lines.
+            try:
+                M, w, h = _crop_transform(b["box"])
+                if w < 2 or h < 2:
+                    raise ValueError("degenerate box %dx%d" % (w, h))
+                crops.append(rotate_crop(img, b["box"]))
+                kept.append(b)
+            except Exception as exc:
+                self.skipped = getattr(self, "skipped", 0) + 1
+                if self.skipped <= 3:
+                    print("[ppocr] line crop skipped: %s" % exc, flush=True)
+        boxes = kept
         flips = self.classify(crops) if (use_cls and self.cls is not None and crops) else [None] * len(crops)
         t2 = time.time()
         lines = []
