@@ -438,7 +438,11 @@ def keyword_hit(keyword, texts):
         return False
     for t in texts:
         n = _norm_kw(t)
-        if k in n:
+        # A short keyword must be (most of) the line it is found in: "INDIA"
+        # as a product name is a line of its own, "India" inside an address
+        # line is not evidence of anything.
+        slack = 12 if any(ch.isdigit() for ch in k) else 6      # "NETWEIGHT:150G" carries its label
+        if k in n and len(n) <= max(2 * len(k), len(k) + slack):
             return True
         if len(k) >= 8 and len(n) >= len(k):          # fuzzy only for long ids
             for i in range(0, len(n) - len(k) + 1):

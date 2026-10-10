@@ -91,16 +91,17 @@
      "default": true,
      "note": "Amul Sugar Free Dark Chocolate 150 g",
      "keywords": [
+      "DARK",
       "SUGAR FREE",
       "SUGARFREE",
-      "DARK CHOCOLATE",
       "150 g",
       "150g",
       "55%",
       "KIF2071",
       "180/-",
       "1.20/g",
-      "26/JUL"
+      "26/JUL",
+      "POLYOLS"
      ]
     },
     {
@@ -122,7 +123,8 @@
       "200/-",
       "1.60/g",
       "16/JUL",
-      "TASTE PROFILE"
+      "TASTE PROFILE",
+      "KARNATAKA"
      ]
     }
    ],
@@ -174,7 +176,11 @@
      ],
      "note": "Same dates and price; only the batch number differs"
     }
-   ]
+   ],
+   "camera": {
+    "exposure_time_absolute": 20
+   },
+   "ocr_gain": 2.5
   },
   {
    "id": "PRD-1005",
@@ -196,6 +202,27 @@
      },
      "default": true,
      "note": "Count the gums; every pocket filled = PASS"
+    }
+   ]
+  },
+  {
+   "id": "PRD-1006",
+   "name": "Bisleri bottle",
+   "pack": "PET water bottle",
+   "sku": "BIS-WB",
+   "image": "products/bisleri-bottle.jpg",
+   "substrate": "Clear PET, curved - laser / CIJ code",
+   "code_location": "Neck or shoulder of the bottle",
+   "camera_id": "OPENAICAM",
+   "recipes": [
+    {
+     "id": "RCP-1601",
+     "name": "Batch - running",
+     "printer": "Laser / CIJ",
+     "lines": 2,
+     "sample": "(teach to learn)",
+     "default": true,
+     "note": "Read with the OPENAICAM (high-res). Pass a bottle to learn the code."
     }
    ]
   }

@@ -12,7 +12,7 @@ The page cannot touch the system on its own, so it posts messages to this host
 over a WebKit script-message channel and the host runs them against a fixed
 allowlist. Nothing outside ACTIONS can be invoked from the page.
 
-    proinspect/kiosk.py [--url URL] [--windowed] [--hide-cursor]
+    proinspect/kiosk.py [--url URL] [--windowed] [--hide-cursor] [--zoom 1.3]
 """
 
 import argparse
@@ -78,10 +78,11 @@ def run_privileged(argv):
 
 
 class Kiosk(Gtk.Window):
-    def __init__(self, url, windowed=False, hide_cursor=False):
+    def __init__(self, url, windowed=False, hide_cursor=False, zoom=1.0):
         super().__init__(title="ProInspect")
         self.url = url
         self.hide_cursor = hide_cursor
+        self.zoom = zoom
         self.connect("destroy", Gtk.main_quit)
         self.connect("key-press-event", self._on_key)
 
@@ -114,6 +115,10 @@ class Kiosk(Gtk.Window):
             self.set_keep_above(True)
 
         self._paint_background()
+        # The pages are laid out at native size; a 1768x828 touch panel wants
+        # everything bigger. Zoom scales layout, text and touch targets alike.
+        if abs(self.zoom - 1.0) > 0.01:
+            self.webview.set_zoom_level(self.zoom)
         self.webview.load_uri(self.url)
 
     # ---------------------------------------------------------------- webview
@@ -261,6 +266,8 @@ def main():
                     help="run in a window instead of fullscreen (development)")
     ap.add_argument("--hide-cursor", action="store_true",
                     help="blank the mouse pointer (touchscreen-only panels)")
+    ap.add_argument("--zoom", type=float, default=1.3,
+                    help="page zoom factor for the panel (default 1.3)")
     args = ap.parse_args()
 
     if not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
@@ -268,7 +275,7 @@ def main():
         return 1
 
     print(f"[kiosk] ProInspect v{VERSION} -> {args.url}", flush=True)
-    Kiosk(args.url, windowed=args.windowed, hide_cursor=args.hide_cursor).show_all()
+    Kiosk(args.url, windowed=args.windowed, hide_cursor=args.hide_cursor, zoom=args.zoom).show_all()
     Gtk.main()
     return 0
 

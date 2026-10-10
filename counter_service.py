@@ -4,7 +4,8 @@ ProInspect counter service.
 
 Watches the belt camera, counts every product that passes the gate, reads the
 batch code printed on it, and serves the live view plus one JSON status the
-run screen polls. There is no sensor: the camera is the sensor.
+run screen polls. Camera-only counting remains the default; an optional GPIO
+proximity trigger can authorize each inspection without changing the dashboard.
 
     /status                        everything the run screen shows, one JSON
     /stream.mjpg                   live MJPEG - UVC frames passed through untouched
@@ -24,6 +25,7 @@ almost nothing. Detection decodes each frame at 1/4 size in grey (about 2 ms).
 Only the one frame chosen per pack is decoded at full size, for the reader.
 """
 
+import atexit
 import collections
 import json
 import os
@@ -40,6 +42,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import ocr
 import count as piece_count
+
+try:
+    import Jetson.GPIO as GPIO
+except Exception as _gpio_exc:
+    GPIO = None
+    print("[counter] Jetson.GPIO unavailable: proximity input disabled: %s" % _gpio_exc, flush=True)
 
 try:
     import ppocr
@@ -110,6 +118,78 @@ WATCHDOG_SECONDS = 6.0             # no frame for this long -> capture child kil
 STALE_SECONDS = 3.0                # no frame for this long -> reported offline
 RESCAN_SECONDS = 2.0
 
+# proximity sensor
+# Optional industrial trigger input. It is deliberately OFF by default so the
+# original camera-only counter remains unchanged until the electrical interface
+# and the Jetson header pin have been verified on the actual machine.
+PROXIMITY_TRIGGER = os.environ.get("PROINSPECT_PROXIMITY_TRIGGER", "0") == "1"
+PROXIMITY_PIN = int(os.environ.get("PROINSPECT_PROXIMITY_PIN", "15"))
+PROXIMITY_ACTIVE_LOW = os.environ.get("PROINSPECT_PROXIMITY_ACTIVE_LOW", "0") == "1"
+PROXIMITY_PENDING_SECONDS = float(os.environ.get("PROINSPECT_PROXIMITY_PENDING_SECONDS", "3.0"))
+
+class ProximitySensor:
+    """Read an optional Jetson GPIO trigger without changing the camera path."""
+
+    def __init__(self, pin=PROXIMITY_PIN, active_low=PROXIMITY_ACTIVE_LOW, enabled=PROXIMITY_TRIGGER):
+        self.pin = pin
+        self.active_low = active_low
+        self.enabled = bool(enabled)
+        self.available = False
+        self.detected = False
+        self.rising = False
+        self.falling = False
+        self.last_error = ""
+        if not self.enabled:
+            return
+        if GPIO is None:
+            self.last_error = "Jetson.GPIO is not installed"
+            print("[proximity] trigger requested but Jetson.GPIO is unavailable", flush=True)
+            return
+        try:
+            GPIO.setmode(GPIO.BOARD)
+            GPIO.setup(self.pin, GPIO.IN)
+            self.available = True
+            print("[proximity] enabled: BOARD pin %d, active_%s" %
+                  (self.pin, "low" if self.active_low else "high"), flush=True)
+        except Exception as exc:
+            self.last_error = str(exc)
+            print("[proximity] GPIO setup failed: %s" % exc, flush=True)
+
+    def update(self):
+        previous = self.detected
+        current = False
+        if self.available:
+            try:
+                value = GPIO.input(self.pin)
+                current = (value == GPIO.LOW) if self.active_low else (value == GPIO.HIGH)
+                self.last_error = ""
+            except Exception as exc:
+                self.last_error = str(exc)
+                current = False
+        self.detected = current
+        self.rising = current and not previous
+        self.falling = previous and not current
+        return {"detected": self.detected, "rising": self.rising, "falling": self.falling}
+
+    def status(self):
+        return {
+            "enabled": self.enabled,
+            "available": self.available,
+            "pin": self.pin,
+            "active_low": self.active_low,
+            "detected": self.detected,
+            "last_error": self.last_error,
+        }
+
+    def close(self):
+        if GPIO is not None and self.available:
+            try:
+                GPIO.cleanup(self.pin)
+            except Exception:
+                pass
+
+
+
 # Presence is measured on the reduced grey decode (~320 px wide).
 LEARN_FRAMES = 15                  # ~half a second of clear belt
 BLOB_MIN_AREA = 0.004              # of the frame, before a moving region is boxed
@@ -123,14 +203,15 @@ TRANSIT_MAX_SECONDS = 10.0         # a pack parked this long is read with what w
 # With the GPU reader a read costs ~100 ms, so several frames of one transit
 # are read and the best result kept: motion blur on one frame is not the end
 # of the pack. Tesseract gets two attempts at most.
-GPU_ATTEMPTS = 4
-GPU_ATTEMPT_GAP = 0.25             # seconds between reads of the same pack
+GPU_ATTEMPTS = 6
+GPU_ATTEMPT_GAP = 0.2              # seconds between reads of the same pack
+SHARP_FRACTION = 0.8               # a look is only worth firing on a frame near the sharpest seen
 PACK_PAD = 0.05                    # grow the pack box before locating print
 LEGIBLE_CONF = 35.0                # below this and not code-shaped: nothing legible
 
 
 # ------------------------------------------------------------------ discovery
-def list_cameras():
+def list_cameras(pinned=True):
     """Capture nodes that emit MJPEG, in stable by-path order."""
     usb_names = {}
     try:
@@ -168,10 +249,10 @@ def list_cameras():
             card = name or node
         found.append({"node": node, "id": name, "name": card})
     want = os.environ.get("PROINSPECT_CAMERA", "").strip().lower()
-    if want:
-        pinned = [c for c in found if want in (c["id"] + " " + c["name"]).lower()]
-        if pinned:
-            return pinned
+    if want and pinned:
+        hit = [c for c in found if want in (c["id"] + " " + c["name"]).lower()]
+        if hit:
+            return hit
     return found
 
 
@@ -974,12 +1055,17 @@ class Reader(threading.Thread):
             # The whole pack, in every orientation: a carton lying sideways
             # prints its big words vertically and the detector only finds them
             # once the crop is turned. All words from all turns are pooled.
-            def read_box(box):
+            best_rot = {"rot": self.rotate_hint, "n": -1}
+
+            def read_box(box, rots=None):
                 pooled, best = [], None
-                for rot in [self.rotate_hint] + [x for x in (0, 90, 270) if x != self.rotate_hint]:
+                for rot in (rots if rots is not None else [self.rotate_hint] + [x for x in (0, 90, 270) if x != self.rotate_hint]):
                     rr = ocr.read_pack_gpu(self.gpu, frame, box, expected=run.get("expected", ""),
                                            gain=self.gain, rotate=rot)
-                    for l in rr.get("all_lines") or []:
+                    got = rr.get("all_lines") or []
+                    if len(got) > best_rot["n"]:
+                        best_rot.update({"rot": rot, "n": len(got)})
+                    for l in got:
                         if l not in pooled:
                             pooled.append(l)
                     if best is None or (rr["text"] and not best["text"]) or (
@@ -996,6 +1082,14 @@ class Reader(threading.Thread):
                     for iy in (0, 1):
                         tx = px + int(ix * pw * 0.42); ty = py + int(iy * ph * 0.42)
                         tiles.append(read_box((tx, ty, int(pw * 0.58), int(ph * 0.58))))
+                if self.gain and self.gain > 1.0:
+                    # Dark cartons carry their product words in small print:
+                    # a finer 3x3 pass, upscaled, in the orientation that read
+                    # best, so 20 px words become 40 px words for the detector.
+                    for ix in range(3):
+                        for iy in range(3):
+                            tx = px + int(ix * pw * 0.30); ty = py + int(iy * ph * 0.30)
+                            tiles.append(read_box((tx, ty, int(pw * 0.40), int(ph * 0.40)), rots=[best_rot["rot"]]))
                 extra = [l for t in tiles for l in (t.get("all_lines") or [])]
                 full["all_lines"] = list(full.get("all_lines") or []) + [l for l in extra if l not in (full.get("all_lines") or [])]
                 if not full["text"]:
@@ -1128,7 +1222,7 @@ class Reader(threading.Thread):
             for other in self.batches:
                 if other["id"] != b["id"]:
                     shared.update(set(other.get("keywords", [])) & set(b.get("keywords", [])))
-            strong = [k for k in kw if k not in shared and sum(ch.isalnum() for ch in k) >= 5 and any(ch.isalpha() for ch in k)]
+            strong = [k for k in kw if k not in shared and sum(ch.isalnum() for ch in k) >= 4 and any(ch.isalpha() for ch in k)]
             weak = [k for k in kw if k not in strong]
             if strong or len(weak) >= 3:
                 score += 3.0 * len(strong) + len(weak)
@@ -1286,7 +1380,15 @@ class Service:
         th = self._load_thresholds()
         self.counter = ProductCounter(self.gate, enter=th["enter"], leave=th["leave"])
         self.run = RunState(RUN_FILE)
-        self.counter.on_count = self.run.bump
+        self.proximity = ProximitySensor()
+        self.sensor_pending = False
+        self.sensor_pending_at = 0.0
+        self.sensor_sequence = 0
+        # In the new sensor-trigger mode the camera still runs continuously,
+        # but the sensor is the event that authorises an inspection. The old
+        # camera-only callback remains the default when the feature is OFF.
+        self.sensor_trigger_enabled = self.proximity.enabled and self.proximity.available
+        self.counter.on_count = None if self.sensor_trigger_enabled else self.run.bump
         self.reader = Reader(self.run)
         self._load_gpu_ocr()
         self.reader.start()
@@ -1307,6 +1409,12 @@ class Service:
         self.cam = None
         self.cam_lock = threading.Lock()
         self.camera_controls = self._load_camera()
+        # Which camera the running product asks for ("" = the machine default).
+        # A product's code can live on a surface one camera sees far better
+        # than another - a curved PET bottle wants the high-res OPENAICAM, a
+        # flat pouch is fine on the ordinary one - so the choice is per product.
+        self.want_camera = self._catalogue_camera(snap0.get("product", ""))
+        self._camera_warned = ""
         self.focusing = False
         self.focus_progress = 0.0
         threading.Thread(target=self._supervise, daemon=True).start()
@@ -1588,14 +1696,83 @@ class Service:
         except (OSError, ValueError, TypeError):
             self.reader.gain = 1.0
 
+    @staticmethod
+    def _catalogue_camera(product):
+        """The camera_id a product asks for, "" if it takes the default."""
+        try:
+            cat = json.loads(CATALOGUE.read_text())
+            prod = [p for p in cat.get("products", []) if p.get("id") == product]
+            return str((prod[0].get("camera_id") if prod else "") or "").strip()
+        except (OSError, ValueError, TypeError):
+            return ""
+
+    @staticmethod
+    def _camera_matches(info, want):
+        """Same rule as PROINSPECT_CAMERA: a substring of the USB id or card name."""
+        if not want:
+            return True
+        return want.lower() in ((info.get("id") or "") + " " + (info.get("name") or "")).lower()
+
+    def _pick_camera(self, found):
+        """The camera the product wants if it is attached, else the default."""
+        want = self.want_camera
+        if want:
+            hit = [c for c in found if self._camera_matches(c, want)]
+            if not hit:
+                hit = [c for c in list_cameras(pinned=False) if self._camera_matches(c, want)]
+            if hit:
+                return hit[0]
+            if self._camera_warned != want:
+                self._camera_warned = want
+                print("[counter] wanted camera %r is not attached - using %s"
+                      % (want, found[0]["name"]), flush=True)
+        return found[0]
+
+    def _stop_camera(self, cam):
+        """
+        Stop a capture thread so the supervisor reopens on the wanted camera.
+
+        Both capture loops poll stop_flag (the GStreamer one every 500 ms, the
+        v4l2-ctl one as soon as its child dies), so this is a clean exit. The
+        slot is cleared on a helper thread: the caller is the HTTP handler for
+        /run/start and must not sit through the teardown.
+        """
+        cam.stop_flag = True
+        try:
+            if cam.proc is not None:
+                cam.proc.kill()
+        except Exception:
+            pass
+
+        def clear():
+            cam.join(timeout=4.0)
+            with self.cam_lock:
+                if self.cam is cam:
+                    self.cam = None
+        threading.Thread(target=clear, daemon=True).start()
+
+    def _relearn_belt_when_clear(self):
+        """Relearn the belt as soon as nothing is in the gate."""
+        def go():
+            deadline = time.time() + 60.0
+            time.sleep(1.5)
+            while time.time() < deadline:
+                _, _, track, _ = self.counter.snapshot()
+                if track is None:
+                    break
+                time.sleep(0.5)
+            self.counter.start_learning()
+        threading.Thread(target=go, daemon=True).start()
+
     def _product_camera(self, product):
-        """Apply a product's camera overrides on top of the machine settings (not persisted)."""
+        """Apply a product's camera choice and control overrides (not persisted)."""
         try:
             cat = json.loads(CATALOGUE.read_text())
             prod = [p for p in cat.get("products", []) if p.get("id") == product]
             over = (prod[0].get("camera") or {}) if prod else {}
+            want = str((prod[0].get("camera_id") if prod else "") or "").strip()
         except (OSError, ValueError, TypeError):
-            over = {}
+            over, want = {}, ""
         ctl = dict(self.camera_controls)
         for k, v in over.items():
             if k in CONTROL_ALLOWLIST:
@@ -1603,21 +1780,42 @@ class Service:
                     ctl[k] = int(float(v))
                 except ValueError:
                     pass
+
+        # A different camera than the one running: stop it and let the
+        # supervisor open the wanted one. The belt reference was learned
+        # through the old camera and is meaningless through the new one, so it
+        # is relearned once the new camera is up and the gate is clear.
+        switched = False
+        if want != self.want_camera:
+            self.want_camera = want
+            self._camera_warned = ""
         cam = self.camera()
+        if cam is not None and not self._camera_matches(cam.info, want):
+            print("[counter] %s wants camera %r - switching from %s (%s)"
+                  % (product, want or "default", cam.name, cam.node), flush=True)
+            self._stop_camera(cam)
+            switched = True
+        if switched:
+            def apply_when_up():
+                deadline = time.time() + 25.0
+                while time.time() < deadline:
+                    c = self.camera()
+                    if c is not None and c.is_alive() and self._camera_matches(c.info, want):
+                        if ctl != getattr(c, "controls", None):
+                            c.apply_controls(ctl)
+                        self._relearn_belt_when_clear()
+                        print("[counter] camera for %s: %s on %s" % (product, c.name, c.node), flush=True)
+                        return
+                    time.sleep(0.5)
+                print("[counter] camera for %s never came up" % product, flush=True)
+            threading.Thread(target=apply_when_up, daemon=True).start()
+            return
+
         if cam is not None and ctl != getattr(cam, "controls", None):
             cam.apply_controls(ctl)
             # Brightness changed: the learned belt is stale. Relearn it as soon
             # as the belt is clear (a carton left on it must not become "belt").
-            def relearn_when_clear():
-                deadline = time.time() + 60.0
-                time.sleep(1.5)
-                while time.time() < deadline:
-                    _, _, track, _ = self.counter.snapshot()
-                    if track is None:
-                        break
-                    time.sleep(0.5)
-                self.counter.start_learning()
-            threading.Thread(target=relearn_when_clear, daemon=True).start()
+            self._relearn_belt_when_clear()
             print("[counter] camera for %s: %s" % (product, over or "machine defaults"), flush=True)
 
     def start_run(self, product, recipe):
@@ -1640,14 +1838,54 @@ class Service:
         self._on_work(ProductCounter.work_from_jpeg(jpg), jpg, now)
 
     def _on_work(self, work, jpg, now):
-        """Both capture paths end here: a grey work image plus the raw JPEG it came from."""
+        """
+        Both capture paths end here: a grey work image plus the raw JPEG it came from.
+
+        Camera frames are still analysed continuously. When the optional sensor
+        trigger is enabled, its rising edge creates an inspection request; the
+        first useful camera track then starts the existing OCR/transit pipeline.
+        The original camera-only counting path is untouched when the trigger is
+        disabled (the default).
+        """
+        sensor_event = self.proximity.update()
+        if self.sensor_trigger_enabled and sensor_event["rising"]:
+            if self.run.snapshot()["active"]:
+                self.sensor_pending = True
+                self.sensor_pending_at = now
+                print("[proximity] product detected -> waiting for camera view", flush=True)
+
         was_learning = self.counter.learning()
         counted = self.counter.feed(work, now)
         if was_learning and not self.counter.learning():
             if self.counter.save_reference(BELT_FILE):
                 print("[counter] belt reference learned -> %s" % BELT_FILE, flush=True)
-        if work is not None and jpg is not None:
-            self._watch_transit(jpg, work, now, counted)
+
+        if work is None or jpg is None:
+            return
+
+        if self.sensor_trigger_enabled:
+            # Do not use the camera's presence threshold as the count trigger.
+            # ProductCounter.feed() still runs because its track/sharpness data
+            # are needed by the existing camera/OCR code. Its count callback is
+            # disabled above in sensor mode, so no duplicate run count occurs.
+            if self.sensor_pending:
+                _in_gate, _armed, track, _seq = self.counter.snapshot()
+                if track is not None and self.transit is None:
+                    self.run.bump(now)
+                    self.sensor_sequence += 1
+                    self.sensor_pending = False
+                    print("[proximity] camera confirmed product -> inspection #%d" %
+                          self.run.snapshot()["count"], flush=True)
+                    self._watch_transit(jpg, work, now, True)
+                elif now - self.sensor_pending_at > PROXIMITY_PENDING_SECONDS:
+                    print("[proximity] trigger expired before product entered camera view", flush=True)
+                    self.sensor_pending = False
+            else:
+                self._watch_transit(jpg, work, now, False)
+            return
+
+        # Original behaviour: camera presence itself is the count trigger.
+        self._watch_transit(jpg, work, now, counted)
 
     def _watch_transit(self, jpg, work, now, counted):
         """
@@ -1687,21 +1925,31 @@ class Service:
                 tr["best"] = (jpg, dict(track), sharp)
                 tr["best_score"] = score
             tr["inside"] = tr["inside"] + 1 if inside else 0
-            if tr["fired"] == 0 and tr["inside"] >= INSIDE_FRAMES:
+            tr["max_sharp"] = max(tr.get("max_sharp", 0.0), sharp if inside else 0.0)
+            sharp_enough = inside and sharp >= SHARP_FRACTION * tr["max_sharp"]
+            if tr["fired"] == 0 and tr["inside"] >= INSIDE_FRAMES and sharp_enough:
                 self._fire(tr, 1, now)
-            elif (gpu and 0 < tr["fired"] < max_attempts and inside
+            elif (gpu and 0 < tr["fired"] < max_attempts and sharp_enough
                   and now - tr["fired_at"] >= GPU_ATTEMPT_GAP):
-                # Another look at the same pack, on this frame: cheap on the
-                # GPU, and the reader keeps whichever read is better.
+                # Another look at the same pack, on THIS frame if it is among
+                # the sharpest so far: a blurred entering frame is a wasted
+                # read, a still frame mid-transit is the one that reads.
                 tr["best"] = (jpg, dict(track), sharp)
                 tr["best_score"] = max(tr["best_score"], score)
                 self._fire(tr, tr["fired"] + 1, now)
 
-        cleared = armed and not in_gate
+        if self.sensor_trigger_enabled:
+            # The sensor is upstream of the camera, so its LOW/falling edge can
+            # happen before the pack leaves the camera view. Do not use the old
+            # gate-clear rule here; let the existing transit timeout handle the
+            # final read while the product is still visible.
+            cleared = False
+        else:
+            cleared = armed and not in_gate
         timed_out = now - tr["started"] > TRANSIT_MAX_SECONDS
         if cleared or timed_out:
             if tr["best"] is not None and tr["fired"] < max_attempts and (
-                    tr["fired"] == 0 or tr["best_score"] > tr["fired_score"] * 1.15):
+                    tr["fired"] == 0 or tr["best_score"] > tr["fired_score"] * 1.05):
                 self._fire(tr, tr["fired"] + 1, now)
             self.transit = None
 
@@ -1729,14 +1977,16 @@ class Service:
                     print("[counter] hardware pipeline failed - using the CPU capture path", flush=True)
                 found = list_cameras()
                 if found:
+                    pick = self._pick_camera(found)
                     if CAPTURE == "gst" and not self.gst_failed:
-                        cam = GstCamera(found[0], self._on_work, self.camera_controls)
+                        cam = GstCamera(pick, self._on_work, self.camera_controls)
                     else:
-                        cam = Camera(found[0], self._on_frame, self.camera_controls)
+                        cam = Camera(pick, self._on_frame, self.camera_controls)
                     cam.start()
                     with self.cam_lock:
                         self.cam = cam
-                    print("[counter] using %s (%s)" % (found[0]["name"], found[0]["node"]),
+                    print("[counter] using %s (%s)%s" % (pick["name"], pick["node"],
+                          (" for camera_id %r" % self.want_camera) if self.want_camera else ""),
                           flush=True)
             else:
                 with cam.cond:
@@ -1758,7 +2008,9 @@ class Service:
         cam = self.camera()
         cs = cam.status() if cam else {"online": False, "fps": 0.0, "name": "", "node": "",
                                        "id": "", "error": "no camera detected"}
-        cs.update({"width": CAM_W, "height": CAM_H, "serve": [SERVE_W, SERVE_H],
+        cs.update({"wanted": self.want_camera,
+                   "camera_match": self._camera_matches(cam.info, self.want_camera) if cam else False,
+                   "width": CAM_W, "height": CAM_H, "serve": [SERVE_W, SERVE_H],
                    "path": cs.get("path", "cpu"),
                    "focus": self.camera_controls.get("focus_absolute"),
                    "focusing": self.focusing,
@@ -1769,6 +2021,9 @@ class Service:
             "run": self.run.snapshot(),
             "gate": self.gate,
             "stream_fps": STREAM_FPS,
+            "proximity": self.proximity.status(),
+            "proximity_trigger": self.sensor_trigger_enabled,
+            "proximity_pending": self.sensor_pending,
             "now": time.time(),
         }
         s.update(self.reader.status())
