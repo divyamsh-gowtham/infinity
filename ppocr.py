@@ -13,8 +13,14 @@ Pre- and post-processing follow PaddleOCR's inference code (BGR in, the same
 normalisation, DB thresholds, CTC decode); the recogniser's character table is
 read out of the ONNX file's own metadata, so the two cannot drift apart.
 
-    ocr = PPOCR()                      # loads the three engines once
-    lines = ocr.read(image_bgr)        # [{"text", "conf", "box"}] top to bottom
+The image stays on the GPU throughout: resize and normalisation for the
+detector, the perspective crop of every line and its resize for the
+recogniser are NPP calls (gpuimg) writing straight into the engines' input
+buffers. Only the detector's probability map and the recogniser's character
+probabilities come back to the CPU, for the contour search and CTC decode.
+
+    ocr = PPOCR()                      # loads the engines once
+    lines = ocr.read(image)            # DevImage or numpy BGR; [{"text", "conf", "box"}]
 """
 
 import pathlib
@@ -23,6 +29,7 @@ import time
 import cv2
 import numpy as np
 
+import gpuimg
 from gpu import TRTEngine
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -40,6 +47,10 @@ CLS_SHAPE = (48, 192)
 
 MEAN = np.array([0.485, 0.456, 0.406], np.float32)
 STD = np.array([0.229, 0.224, 0.225], np.float32)
+# v -> v * scale + shift gives (v/255 - mean)/std for the detector and
+# (v/255 - 0.5)/0.5 for the recogniser; applied on the GPU per channel.
+DET_SCALE, DET_SHIFT = 1.0 / (255.0 * STD), -MEAN / STD
+REC_SCALE, REC_SHIFT = (1.0 / 127.5,) * 3, (-1.0,) * 3
 
 
 # ------------------------------------------------------------- character table
@@ -99,14 +110,22 @@ def order_points(pts):
     return np.array([pts[np.argmin(s)], pts[np.argmin(d)], pts[np.argmax(s)], pts[np.argmax(d)]], np.float32)
 
 
-def rotate_crop(img, box):
-    """Perspective-crop a quad to an upright rectangle; tall crops turn sideways."""
+def _crop_transform(box):
     pts = order_points(box)
     w = int(max(np.linalg.norm(pts[0] - pts[1]), np.linalg.norm(pts[2] - pts[3])))
     h = int(max(np.linalg.norm(pts[0] - pts[3]), np.linalg.norm(pts[1] - pts[2])))
     w, h = max(w, 1), max(h, 1)
     dst = np.array([[0, 0], [w, 0], [w, h], [0, h]], np.float32)
-    M = cv2.getPerspectiveTransform(pts, dst)
+    return cv2.getPerspectiveTransform(pts, dst), w, h
+
+
+def rotate_crop(img, box):
+    """Perspective-crop a quad to an upright rectangle; tall crops turn sideways."""
+    M, w, h = _crop_transform(box)
+    if isinstance(img, gpuimg.DevImage):
+        crop = img.warp_perspective(M, w, h)
+        # np.rot90 turns anticlockwise
+        return crop.rotate(270) if h / float(w) >= 1.5 else crop
     crop = cv2.warpPerspective(img, M, (w, h), borderMode=cv2.BORDER_REPLICATE, flags=cv2.INTER_CUBIC)
     if h / float(w) >= 1.5:
         crop = np.rot90(crop)
@@ -137,16 +156,16 @@ class PPOCR:
 
     # -- detection ---------------------------------------------------------
     def detect(self, img):
-        h, w = img.shape[:2]
+        """Text line boxes in a DevImage (BGR), coordinates in its pixels."""
+        h, w = img.h, img.w
         limit = min(DET_MAX_SIDE, self.det_max[2], self.det_max[3])
         ratio = min(1.0, limit / float(max(h, w)))
         nh = max(32, int(round(h * ratio / 32)) * 32)
         nw = max(32, int(round(w * ratio / 32)) * 32)
         nh, nw = min(nh, self.det_max[2]), min(nw, self.det_max[3])
-        rs = cv2.resize(img, (nw, nh))
-        x = (rs.astype(np.float32) / 255.0 - MEAN) / STD
-        x = np.ascontiguousarray(x.transpose(2, 0, 1)[None])
-        prob = self.det.infer(x)[0, 0]                     # (nh, nw)
+        # resize + normalise + NCHW on the GPU, straight into the engine's input
+        img.to_tensor(self.det.input_ptr(), nw, nh, DET_SCALE, DET_SHIFT)
+        prob = self.det.infer_device((1, 3, nh, nw))[0, 0]    # (nh, nw)
         boxes = self._boxes(prob, w / float(nw), h / float(nh))
         return boxes
 
@@ -186,6 +205,8 @@ class PPOCR:
     def classify(self, crops):
         flips = []
         for crop in crops:
+            if isinstance(crop, gpuimg.DevImage):
+                crop = crop.download()
             x = self._norm(crop, CLS_SHAPE[0], CLS_SHAPE[1], pad_to=CLS_SHAPE[1])
             p = self.cls.infer(x)[0]
             flips.append(bool(p[1] > CLS_THRESH))
@@ -193,10 +214,11 @@ class PPOCR:
 
     # -- recognition -------------------------------------------------------
     def recognize(self, crop):
-        h, w = crop.shape[:2]
+        """One line crop (DevImage BGR) -> (text, mean confidence)."""
+        h, w = crop.h, crop.w
         rw = int(min(self.rec_max_w, max(32, round(w * REC_H / float(h)))))
-        x = self._norm(crop, REC_H, rw)
-        probs = self.rec.infer(x)[0]                       # (T, classes)
+        crop.to_tensor(self.rec.input_ptr(), rw, REC_H, REC_SCALE, REC_SHIFT, cubic=True)
+        probs = self.rec.infer_device((1, 3, REC_H, rw))[0]  # (T, classes)
         idx = probs.argmax(1)
         conf = probs.max(1)
         text, confs, prev = [], [], -1
@@ -217,10 +239,12 @@ class PPOCR:
 
     # -- everything --------------------------------------------------------
     def read(self, img, use_cls=True, max_lines=12):
-        """Text lines in the image, top to bottom: [{"text","conf","box","flip"}]."""
+        """
+        Text lines in the image, top to bottom: [{"text","conf","box","flip"}].
+        `img` is a gpuimg.DevImage or a numpy image (uploaded once here).
+        """
         t0 = time.time()
-        if img.ndim == 2:
-            img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+        img = gpuimg.as_device(img)
         boxes = self.detect(img)[:max_lines]
         t1 = time.time()
         crops = [rotate_crop(img, b["box"]) for b in boxes]
@@ -231,14 +255,14 @@ class PPOCR:
             if flip is None:
                 # no classifier: read both ways up, keep the confident one
                 text, conf = self.recognize(crop)
-                text2, conf2 = self.recognize(cv2.rotate(crop, cv2.ROTATE_180))
+                text2, conf2 = self.recognize(crop.rotate(180))
                 if conf2 > conf:
                     text, conf, flip = text2, conf2, True
                 else:
                     flip = False
             else:
                 if flip:
-                    crop = cv2.rotate(crop, cv2.ROTATE_180)
+                    crop = crop.rotate(180)
                 text, conf = self.recognize(crop)
             if text.strip():
                 lines.append({"text": text, "conf": round(conf * 100.0, 1),

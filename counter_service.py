@@ -55,6 +55,14 @@ except Exception as _exc:                      # tensorrt missing: CPU reader on
     ppocr = None
     print("[counter] GPU OCR unavailable: %s" % _exc, flush=True)
 
+try:
+    import gpuimg                              # frames and OCR preprocessing on the GPU (NPP)
+    if not gpuimg.available():
+        raise RuntimeError("NPP/CUDA not usable")
+except Exception as _exc:
+    gpuimg = None
+    print("[counter] GPU image path unavailable: %s" % _exc, flush=True)
+
 HERE = pathlib.Path(__file__).resolve().parent
 CONFIG = HERE / "config"
 GATE_FILE = CONFIG / "gate.json"
@@ -103,8 +111,27 @@ GST_PIPELINE = (
     "video/x-raw,format=GRAY8,width={ww},height={wh} ! appsink name=worksink sync=false max-buffers=2 drop=true "
     "dec. ! queue max-size-buffers=2 leaky=downstream ! nvvidconv ! "
     "video/x-raw(memory:NVMM),width={sw},height={sh} ! nvjpegenc quality={q} ! "
-    "appsink name=panelsink sync=false max-buffers=2 drop=true"
+    "appsink name=panelsink sync=false max-buffers=2 drop=true "
+    # the decoded full-size frame itself (NV12, system memory) for the reader:
+    # no JPEG is ever decoded on the CPU, the frame goes straight to the GPU.
+    # Getting it out of NVMM costs nvvidconv a 7.5 MB copy per frame, so the
+    # valve only opens while a pack is in (or approaching) the gate.
+    "dec. ! queue max-size-buffers=2 leaky=downstream ! valve name=fullvalve drop=true ! nvvidconv ! "
+    # async=false: a sink behind a closed valve must not hold up preroll
+    "video/x-raw,format=NV12 ! appsink name=fullsink sync=false async=false max-buffers=2 drop=true"
 )
+
+
+def _nv12_of(sample):
+    """(bytes, width, height) of a GStreamer NV12 sample, or None."""
+    if sample is None:
+        return None
+    try:
+        buf = sample.get_buffer()
+        st = sample.get_caps().get_structure(0)
+        return buf.extract_dup(0, buf.get_size()), int(st.get_value("width")), int(st.get_value("height"))
+    except Exception:
+        return None
 WORK_W, WORK_H = CAM_W // WORK_REDUCE, CAM_H // WORK_REDUCE
 # Fixed focus: continuous autofocus parked the lens at 1023 (its far end) over
 # a featureless belt, and every pack came through blurred. The belt plane
@@ -763,6 +790,11 @@ class GstCamera(threading.Thread):
         self.proc = None             # kept for the supervisor's interface
         self.failed = False
         self._ring = collections.OrderedDict()     # pts -> raw jpeg
+        self._full_ring = collections.OrderedDict()   # pts -> decoded NV12 sample (held, not copied)
+        self.full = None                          # the latest decoded full-size sample
+        self._full_n = 0
+        self._valve = None
+        self._full_open = False
         self._count = 0
         self._tick = time.time()
         self._panel_n = 0
@@ -787,7 +819,7 @@ class GstCamera(threading.Thread):
                     "online": self.online and not stale,
                     "fps": 0.0 if stale else round(self.fps, 1),
                     "error": ("stalled - no frame for %.0fs" % age) if stale else self.error,
-                    "path": "hardware"}
+                    "path": "hardware", "full_frames": self._full_n}
 
     def wait_frame(self, seq, timeout=1.0):
         with self.cond:
@@ -826,6 +858,52 @@ class GstCamera(threading.Thread):
             self._ring.popitem(last=False)
         return Gst.FlowReturn.OK
 
+    def _on_full(self, sink):
+        from gi.repository import Gst
+        sample = sink.emit("pull-sample")
+        if sample is None:
+            return Gst.FlowReturn.OK
+        # Keep a reference to the decoder's buffer, no copy: the bytes are only
+        # pulled out for the few frames the reader actually looks at.
+        self.full = sample
+        self._full_n += 1
+        self._full_ring[int(sample.get_buffer().pts)] = sample
+        while len(self._full_ring) > 6:
+            self._full_ring.popitem(last=False)
+        return Gst.FlowReturn.OK
+
+    def want_full(self, flag):
+        """Open or close the full-frame branch; cheap to call every frame."""
+        flag = bool(flag)
+        if flag == self._full_open or self._valve is None:
+            return
+        self._full_open = flag
+        try:
+            self._valve.set_property("drop", not flag)
+        except Exception as exc:
+            print("[counter] full-frame valve: %s" % exc, flush=True)
+
+    def _full_near(self, pts):
+        """The decoded frame for this timestamp, or the nearest within 100 ms, or None."""
+        sample = self._full_ring.get(pts)
+        if sample is not None:
+            return sample
+        best, best_dt = None, 100 * 1000 * 1000
+        for p, smp in self._full_ring.items():
+            dt = abs(p - pts)
+            if dt < best_dt:
+                best, best_dt = smp, dt
+        return best
+
+    def gray_full(self):
+        """The latest full-size luma plane from the hardware decoder, or None."""
+        self.want_full(True)
+        nv = _nv12_of(self.full)
+        if nv is None:
+            return None
+        data, w, h = nv
+        return np.frombuffer(data, np.uint8)[:w * h].reshape(h, w)
+
     def _on_work(self, sink):
         from gi.repository import Gst
         sample = sink.emit("pull-sample")
@@ -853,8 +931,9 @@ class GstCamera(threading.Thread):
             self.online = True
             self.error = ""
         raw = self._ring.get(int(buf.pts)) or self.raw
+        full = self._full_near(int(buf.pts))
         try:
-            self.on_work(work, raw, now)
+            self.on_work(work, raw, now, full)
         except Exception as exc:
             print("[counter] frame error: %s" % exc, flush=True)
         return Gst.FlowReturn.OK
@@ -892,10 +971,13 @@ class GstCamera(threading.Thread):
                 self.failed = True
                 self._publish(_placeholder("NO SIGNAL", "hardware pipeline refused"), False, str(exc))
                 return
-            for name, cb in (("rawsink", self._on_raw), ("worksink", self._on_work), ("panelsink", self._on_panel)):
+            for name, cb in (("rawsink", self._on_raw), ("worksink", self._on_work),
+                             ("panelsink", self._on_panel), ("fullsink", self._on_full)):
                 sink = pipe.get_by_name(name)
                 sink.set_property("emit-signals", True)
                 sink.connect("new-sample", cb)
+            self._valve = pipe.get_by_name("fullvalve")
+            self._full_open = False
             bus = pipe.get_bus()
             pipe.set_state(Gst.State.PLAYING)
             started = time.time()
@@ -966,6 +1048,7 @@ class Reader(threading.Thread):
         self.pending = 0
         self.gpu = None              # a ppocr.PPOCR when the engines are built
         self.engine_name = "tesseract"
+        self.frame_path = ""         # how the last frame reached the reader (status)
         self.code_window = None      # {"x","y","w","h"} as fractions of the pack box
 
     def clear(self):
@@ -975,9 +1058,13 @@ class Reader(threading.Thread):
             self.thumbs.clear()
             self.frame_jpg = None
 
-    def submit(self, n, attempt, jpg, track, sharp):
-        """Queue one frame for pack n. Drops the oldest job if the reader is behind."""
-        job = {"n": n, "attempt": attempt, "jpg": jpg, "track": track, "sharp": sharp,
+    def submit(self, n, attempt, jpg, track, sharp, nv12=None):
+        """
+        Queue one frame for pack n: the camera's JPEG and, from the hardware
+        path, the decoded frame (bytes, w, h). Drops the oldest job if the
+        reader is behind.
+        """
+        job = {"n": n, "attempt": attempt, "jpg": jpg, "nv12": nv12, "track": track, "sharp": sharp,
                "at": time.time()}
         try:
             self.q.put_nowait(job)
@@ -1010,11 +1097,43 @@ class Reader(threading.Thread):
                 with self.lock:
                     self.pending = self.q.qsize()
 
-    def _process(self, job):
+    def _frame_of(self, job):
+        """
+        The pack frame as (DevImage on the GPU, numpy frame). On the hardware
+        path the decoder's NV12 frame is uploaded and converted on the GPU and
+        no JPEG is decoded at all; the CPU fallback decodes the JPEG and uploads
+        it. Without a GPU only the numpy frame is returned.
+        """
+        nv = job.get("nv12")
+        if self.gpu is not None and gpuimg is not None and nv is not None:
+            data, w, h = nv
+            try:
+                self.frame_path = "decoder->gpu"
+                return gpuimg.DevImage.from_nv12(data, w, h), None
+            except Exception as exc:
+                print("[reader] NV12 upload failed, decoding JPEG: %s" % exc, flush=True)
         frame = cv2.imdecode(np.frombuffer(job["jpg"], np.uint8), cv2.IMREAD_COLOR)
         if frame is None:
             raise ValueError("undecodable frame")
-        H, W = frame.shape[:2]
+        if self.gpu is not None and gpuimg is not None:
+            try:
+                self.frame_path = "jpeg->gpu"
+                return gpuimg.DevImage.upload(frame), frame
+            except Exception as exc:
+                print("[reader] GPU upload failed: %s" % exc, flush=True)
+        self.frame_path = "cpu"
+        return None, frame
+
+    @staticmethod
+    def _crop(dev, frame, x0, y0, x1, y1):
+        """A numpy BGR crop, pulled from the GPU image when that is all there is."""
+        if dev is not None:
+            return dev.roi(x0, y0, x1 - x0, y1 - y0).download()
+        return frame[y0:y1, x0:x1]
+
+    def _process(self, job):
+        dev, frame = self._frame_of(job)
+        H, W = (dev.h, dev.w) if dev is not None else frame.shape[:2]
         t = job["track"] or {"x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0}
         px = int(max(0.0, t["x"] - PACK_PAD) * W)
         py = int(max(0.0, t["y"] - PACK_PAD) * H)
@@ -1025,10 +1144,10 @@ class Reader(threading.Thread):
             self.last_pack = {"jpg": job["jpg"], "pack": (px, py, pw, ph), "n": job["n"],
                               "size": (W, H)}
         if self.count_spec:
-            return self._process_count(job, frame, (px, py, pw, ph), run)
+            return self._process_count(job, dev if dev is not None else frame, (px, py, pw, ph), run)
         r = None
         win_r = None
-        if self.gpu is not None:
+        if self.gpu is not None and dev is not None:
             cw = self.code_window
             if cw:
                 # The operator showed where the code is on the pack: look there
@@ -1042,7 +1161,7 @@ class Reader(threading.Thread):
                     ww = int(min(1.0 - max(0.0, win["x"] - m), win["w"] + 2 * m) * pw)
                     wh = int(min(1.0 - max(0.0, win["y"] - m), win["h"] + 2 * m) * ph)
                     for rot in rot_first:
-                        r = ocr.read_pack_gpu(self.gpu, frame, (wx, wy, ww, wh), expected=run.get("expected", ""),
+                        r = ocr.read_pack_gpu(self.gpu, dev, (wx, wy, ww, wh), expected=run.get("expected", ""),
                                               gain=self.gain, rotate=rot)
                         if r["text"]:
                             self.rotate_hint = rot       # next pack: this orientation first
@@ -1060,7 +1179,7 @@ class Reader(threading.Thread):
             def read_box(box, rots=None):
                 pooled, best = [], None
                 for rot in (rots if rots is not None else [self.rotate_hint] + [x for x in (0, 90, 270) if x != self.rotate_hint]):
-                    rr = ocr.read_pack_gpu(self.gpu, frame, box, expected=run.get("expected", ""),
+                    rr = ocr.read_pack_gpu(self.gpu, dev, box, expected=run.get("expected", ""),
                                            gain=self.gain, rotate=rot)
                     got = rr.get("all_lines") or []
                     if len(got) > best_rot["n"]:
@@ -1111,6 +1230,8 @@ class Reader(threading.Thread):
                 print("[reader] %s - falling back to tesseract for this pack" % r["error"], flush=True)
                 r = None
         if r is None:
+            if frame is None:
+                frame = dev.download()          # tesseract wants the pixels on the CPU
             hint = self.rotate_hint if self.rotate_hint else run.get("rotate", 0)
             rotations = [hint] + [x for x in (0, 90, 180, 270) if x != hint]
             r = ocr.read_pack(frame, (px, py, pw, ph), rotations=rotations,
@@ -1150,7 +1271,7 @@ class Reader(threading.Thread):
             m = 0.06
             x0 = int(max(0.0, b["x"] - m * b["w"]) * W); y0 = int(max(0.0, b["y"] - m * b["h"]) * H)
             x1 = int(min(1.0, b["x"] + b["w"] * (1 + m)) * W); y1 = int(min(1.0, b["y"] + b["h"] * (1 + m)) * H)
-            crop = frame[y0:y1, x0:x1]
+            crop = self._crop(dev, frame, x0, y0, x1, y1)
             if crop.size:
                 if r["rotate"]:
                     turns = {90: cv2.ROTATE_90_CLOCKWISE, 180: cv2.ROTATE_180,
@@ -1159,7 +1280,7 @@ class Reader(threading.Thread):
                 ok, enc = cv2.imencode(".jpg", crop, [cv2.IMWRITE_JPEG_QUALITY, 82])
                 thumb = enc.tobytes() if ok else None
         else:
-            crop = frame[py:py + ph, px:px + pw]
+            crop = self._crop(dev, frame, px, py, px + pw, py + ph)
             if crop.size:
                 ok, enc = cv2.imencode(".jpg", crop, [cv2.IMWRITE_JPEG_QUALITY, 70])
                 thumb = enc.tobytes() if ok else None
@@ -1274,7 +1395,7 @@ class Reader(threading.Thread):
             publish = better
 
         if DEBUG_ON and publish:
-            self._debug_save(job["n"], frame, (px, py, pw, ph), r, thumb)
+            self._debug_save(job["n"], dev if dev is not None else frame, (px, py, pw, ph), r, thumb, raw=job["jpg"])
 
         print("[reader] pack %d attempt %d: %r conf %.0f rot %d in %d ms (%d reads)%s" % (
             job["n"], job["attempt"], r["text"].replace("\n", " | "), r["conf"], r["rotate"],
@@ -1285,7 +1406,15 @@ class Reader(threading.Thread):
         t0 = time.time()
         spec = self.count_spec
         expected = int(spec.get("expected", 0))
-        r = piece_count.count_pieces(frame, pack, expected, spec.get("params"))
+        px, py, pw, ph = pack
+        if gpuimg is not None and isinstance(frame, gpuimg.DevImage):
+            # only the pack's own pixels leave the GPU
+            origin = (px, py, frame.w, frame.h)
+            crop = frame.roi(px, py, pw, ph).download()
+            local = (0, 0, crop.shape[1], crop.shape[0])
+        else:
+            origin, crop, local = None, frame, pack
+        r = piece_count.count_pieces(crop, local, expected, spec.get("params"), origin=origin)
         ok = r["count"] == expected and not r["error"]
         text = ("%d of %d pieces" % (r["count"], expected)) + (
             "" if ok else ("  ·  missing %d" % r["missing"] if r["missing"] else "  ·  %d extra" % r["extra"]))
@@ -1305,7 +1434,7 @@ class Reader(threading.Thread):
                         "id": run.get("recipe", ""), "text": text,
                         "evidence": ("missing %d" % r["missing"]) if r["missing"] else ("%d extra" % r["extra"]) if r["extra"] else "complete"},
         }
-        vis = piece_count.draw(frame, r)
+        vis = piece_count.draw(crop, r, origin=origin)
         thumb = None
         if vis is not None:
             okj, enc = cv2.imencode(".jpg", vis, [cv2.IMWRITE_JPEG_QUALITY, 82])
@@ -1331,26 +1460,39 @@ class Reader(threading.Thread):
                 else:
                     self.log.append(entry)
         if DEBUG_ON and better:
-            self._debug_save(job["n"], frame, pack, {"box": r.get("box"), "text": text}, thumb)
+            self._debug_save(job["n"], frame, pack, {"box": r.get("box"), "text": text}, thumb, raw=job["jpg"])
         print("[reader] pack %d count: %s (%d ms)" % (job["n"], text, result["ms"]), flush=True)
 
-    def _debug_save(self, n, frame, pack, r, thumb):
+    def _debug_save(self, n, frame, pack, r, thumb, raw=None):
+        """
+        debug/packs/pack_N.jpg is the camera's own full-size JPEG, untouched
+        (free to keep, and what offline OCR tuning needs); pack_N_vis.jpg is the
+        annotated frame at quarter size, drawn from the GPU copy.
+        """
         try:
             DEBUG_DIR.mkdir(parents=True, exist_ok=True)
-            vis = frame.copy()
+            if gpuimg is not None and isinstance(frame, gpuimg.DevImage):
+                FW, FH = frame.w, frame.h
+                vis = frame.resize(FW // 4, FH // 4).download()
+            else:
+                FH, FW = frame.shape[:2]
+                vis = cv2.resize(frame, (FW // 4, FH // 4), interpolation=cv2.INTER_AREA)
             H, W = vis.shape[:2]
-            px, py, pw, ph = pack
-            cv2.rectangle(vis, (px, py), (px + pw, py + ph), (0, 200, 255), 2)
+            sc = W / float(FW)
+            px, py, pw, ph = [int(v * sc) for v in pack]
+            cv2.rectangle(vis, (px, py), (px + pw, py + ph), (0, 200, 255), 1)
             if r["box"]:
                 b = r["box"]
                 cv2.rectangle(vis, (int(b["x"] * W), int(b["y"] * H)),
-                              (int((b["x"] + b["w"]) * W), int((b["y"] + b["h"]) * H)), (0, 180, 0), 3)
-            cv2.putText(vis, ("#%d %s" % (n, r["text"].replace("\n", " | ")))[:80], (12, 30),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 255), 2, cv2.LINE_AA)
+                              (int((b["x"] + b["w"]) * W), int((b["y"] + b["h"]) * H)), (0, 180, 0), 2)
+            cv2.putText(vis, ("#%d %s" % (n, r["text"].replace("\n", " | ")))[:80], (8, 20),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 1, cv2.LINE_AA)
             ok, enc = cv2.imencode(".jpg", vis, [cv2.IMWRITE_JPEG_QUALITY, 80])
             if ok:
                 slot = n % DEBUG_PACKS
-                (DEBUG_DIR / ("pack_%d.jpg" % slot)).write_bytes(enc.tobytes())
+                (DEBUG_DIR / ("pack_%d_vis.jpg" % slot)).write_bytes(enc.tobytes())
+                if raw:
+                    (DEBUG_DIR / ("pack_%d.jpg" % slot)).write_bytes(raw)
                 if thumb is not None:
                     (DEBUG_DIR / ("pack_%d_patch.jpg" % slot)).write_bytes(thumb)
                 with self.lock:
@@ -1362,7 +1504,8 @@ class Reader(threading.Thread):
         with self.lock:
             cur = dict(self.current)
             return {"ocr": cur, "ocr_log": list(self.log), "ocr_pending": self.pending,
-                    "rotate_hint": self.rotate_hint, "ocr_engine": self.engine_name}
+                    "rotate_hint": self.rotate_hint, "ocr_engine": self.engine_name,
+                    "frame_path": self.frame_path}
 
     def thumb(self, n=None):
         with self.lock:
@@ -1487,9 +1630,13 @@ class Service:
                 time.sleep(0.45)                       # let the lens settle
                 best = 0.0
                 for _ in range(3):
-                    raw = cam.raw
-                    img = (cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_REDUCED_GRAYSCALE_2)
-                           if raw else None)
+                    gray = cam.gray_full() if hasattr(cam, "gray_full") else None
+                    if gray is not None:
+                        img = np.ascontiguousarray(gray[::2, ::2])   # decoder's own luma, no JPEG decode
+                    else:
+                        raw = cam.raw
+                        img = (cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_REDUCED_GRAYSCALE_2)
+                               if raw else None)
                     if img is None:
                         time.sleep(0.1)
                         continue
@@ -1837,9 +1984,10 @@ class Service:
         """CPU capture path: decode the work image here."""
         self._on_work(ProductCounter.work_from_jpeg(jpg), jpg, now)
 
-    def _on_work(self, work, jpg, now):
+    def _on_work(self, work, jpg, now, full=None):
         """
-        Both capture paths end here: a grey work image plus the raw JPEG it came from.
+        Both capture paths end here: a grey work image plus the raw JPEG it came
+        from and, on the hardware path, the decoder's full-size frame (`full`).
 
         Camera frames are still analysed continuously. When the optional sensor
         trigger is enabled, its rising edge creates an inspection request; the
@@ -1860,6 +2008,12 @@ class Service:
             if self.counter.save_reference(BELT_FILE):
                 print("[counter] belt reference learned -> %s" % BELT_FILE, flush=True)
 
+        # Full-size frames are only pulled off the decoder while something is
+        # in the gate or a pack is being watched (and during a focus sweep).
+        cam = self.cam
+        if cam is not None and hasattr(cam, "want_full"):
+            cam.want_full(self.counter.snapshot()[0] or self.transit is not None or self.focusing)
+
         if work is None or jpg is None:
             return
 
@@ -1876,18 +2030,18 @@ class Service:
                     self.sensor_pending = False
                     print("[proximity] camera confirmed product -> inspection #%d" %
                           self.run.snapshot()["count"], flush=True)
-                    self._watch_transit(jpg, work, now, True)
+                    self._watch_transit(jpg, work, now, True, full)
                 elif now - self.sensor_pending_at > PROXIMITY_PENDING_SECONDS:
                     print("[proximity] trigger expired before product entered camera view", flush=True)
                     self.sensor_pending = False
             else:
-                self._watch_transit(jpg, work, now, False)
+                self._watch_transit(jpg, work, now, False, full)
             return
 
         # Original behaviour: camera presence itself is the count trigger.
-        self._watch_transit(jpg, work, now, counted)
+        self._watch_transit(jpg, work, now, counted, full)
 
-    def _watch_transit(self, jpg, work, now, counted):
+    def _watch_transit(self, jpg, work, now, counted, full=None):
         """
         Pick the frame to read for the pack in the gate, and hand it over.
 
@@ -1922,7 +2076,7 @@ class Service:
                       and track["w"] * track["h"] > 0.01)
             score = sharp * (1.0 if inside else 0.25)
             if score > tr["best_score"]:
-                tr["best"] = (jpg, dict(track), sharp)
+                tr["best"] = (jpg, full, dict(track), sharp)
                 tr["best_score"] = score
             tr["inside"] = tr["inside"] + 1 if inside else 0
             tr["max_sharp"] = max(tr.get("max_sharp", 0.0), sharp if inside else 0.0)
@@ -1934,7 +2088,7 @@ class Service:
                 # Another look at the same pack, on THIS frame if it is among
                 # the sharpest so far: a blurred entering frame is a wasted
                 # read, a still frame mid-transit is the one that reads.
-                tr["best"] = (jpg, dict(track), sharp)
+                tr["best"] = (jpg, full, dict(track), sharp)
                 tr["best_score"] = max(tr["best_score"], score)
                 self._fire(tr, tr["fired"] + 1, now)
 
@@ -1954,8 +2108,8 @@ class Service:
             self.transit = None
 
     def _fire(self, tr, attempt, now):
-        jpg, track, sharp = tr["best"]
-        self.reader.submit(tr["n"], attempt, jpg, track, sharp)
+        jpg, full, track, sharp = tr["best"]
+        self.reader.submit(tr["n"], attempt, jpg, track, sharp, nv12=_nv12_of(full))
         tr["fired"] = attempt
         tr["fired_score"] = tr["best_score"]
         tr["fired_at"] = now

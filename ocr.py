@@ -36,6 +36,8 @@ import time
 import cv2
 import numpy as np
 
+import gpuimg
+
 TESSERACT = "/usr/bin/tesseract"
 
 # The character set a packaging code actually uses. Constraining it stops
@@ -491,7 +493,10 @@ def read_pack_gpu(engine, frame, pack, expected="", gain=1.0, rotate=0, min_side
     the orientation classifier, so nothing is retried.
     """
     t0 = time.time()
-    H, W = frame.shape[:2]
+    # The frame is a gpuimg.DevImage already on the GPU (the service hands the
+    # hardware decoder's output over directly); a numpy frame is uploaded once.
+    frame = gpuimg.as_device(frame)
+    H, W = frame.h, frame.w
     x, y, w, h = pack
     x0, y0 = max(0, int(x)), max(0, int(y))
     x1, y1 = min(W, int(x + w)), min(H, int(y + h))
@@ -501,33 +506,28 @@ def read_pack_gpu(engine, frame, pack, expected="", gain=1.0, rotate=0, min_side
     if x1 - x0 < 16 or y1 - y0 < 16:
         out["error"] = "pack box too small"
     else:
-        crop = frame[y0:y1, x0:x1]
-        if crop.ndim == 2:
-            crop = cv2.cvtColor(crop, cv2.COLOR_GRAY2BGR)
+        crop = frame.roi(x0, y0, x1 - x0, y1 - y0)
         if gain and abs(gain - 1.0) > 0.01:
             # Dot-matrix print on dark board: the detector skips a row of faint
             # dots but finds a stroke, so the dots are first blurred into strokes
             # (sigma ~1.6 px at full resolution), then lifted by the gain.
             # Measured on the real Amul carton: this turned nothing into a
             # complete read of batch id and both dates.
-            g = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
-            g = cv2.GaussianBlur(g, (0, 0), 1.6)
+            g = crop.gray().gauss(1.6)
             # Auto-level: lift the print to ~230 but never past it, so a change
             # of exposure does not turn the glyphs into saturated blobs. The
             # configured gain is the ceiling.
-            p99 = float(np.percentile(g, 99.5))
+            p99 = g.percentile(99.5)
             lift = min(float(gain), 230.0 / max(p99, 1.0))
-            g = np.clip(g.astype(np.float32) * lift, 0, 255).astype(np.uint8)
-            crop = cv2.cvtColor(g, cv2.COLOR_GRAY2BGR)
+            crop = g.mul(lift).bgr()
         # A small code window is upscaled so the detector sees glyphs, not
         # specks; a rotated crop turns vertical print into lines it can find.
         scale = 1.0
-        if max(crop.shape[:2]) < min_side:
-            scale = min(3.0, float(min_side) / max(crop.shape[:2]))
-            crop = cv2.resize(crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)
+        if max(crop.w, crop.h) < min_side:
+            scale = min(3.0, float(min_side) / max(crop.w, crop.h))
+            crop = crop.resize(round(crop.w * scale), round(crop.h * scale), cubic=True)
         if rotate:
-            crop = cv2.rotate(crop, {90: cv2.ROTATE_90_CLOCKWISE, 180: cv2.ROTATE_180,
-                                     270: cv2.ROTATE_90_COUNTERCLOCKWISE}[rotate])
+            crop = crop.rotate(rotate)
         out["rotate"] = rotate
         try:
             lines = engine.read(crop)

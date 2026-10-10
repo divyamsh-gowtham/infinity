@@ -105,15 +105,31 @@ counter with a thumbnail of the patch, MATCH / MISMATCH against the recipe's
 **exactly** - a one-digit-off lot is a mismatch, deliberately.
 
 **Everything that can run off the CPU does.** Capture goes through one
-GStreamer pipeline: the UVC MJPEG frames are tee'd raw for the reader, decoded
-once by the NVJPG engine (`nvv4l2decoder mjpeg=1`), scaled by the VIC into the
-grey work image the counter analyses and into the panel frame, which the
-hardware JPEG encoder compresses for the stream. The CPU never decodes a
-frame. If that pipeline will not start the service falls back to the plain
-`v4l2-ctl` path (`PROINSPECT_CAPTURE=v4l2ctl` forces it). Reading runs
-PP-OCRv4 (detector, orientation classifier, recogniser) on the GPU through
-TensorRT - `gpu.py` is the engine wrapper (ctypes against libcudart, no pip
-needed), `ppocr.py` the pipeline. Engines are built once on the box:
+GStreamer pipeline: the UVC MJPEG frames are tee'd raw (kept only for the
+snapshot, the debug files and the CPU fallback), decoded once by the NVJPG
+engine (`nvv4l2decoder mjpeg=1`), scaled by the VIC into the grey work image
+the counter analyses and into the panel frame, which the hardware JPEG encoder
+compresses for the stream. A fourth branch hands the decoded full-size frame
+itself (NV12) to the reader, behind a `valve` that opens only while something
+is in the gate - pulling 7.5 MB frames out of NVMM costs nvvidconv a copy, so
+it is not done for an empty belt. The CPU never decodes a frame. If that
+pipeline will not start the service falls back to the plain `v4l2-ctl` path
+(`PROINSPECT_CAPTURE=v4l2ctl` forces it); the reader then decodes the JPEG and
+uploads it.
+
+From there the image stays on the GPU: `gpuimg.py` binds NVIDIA's NPP image
+library through ctypes (NV12 to BGR with the exact JPEG colour matrix, crop,
+resize, rotate, Gaussian blur, histogram, perspective crop, float
+normalisation) and writes the detector's and recogniser's input tensors
+straight into the TensorRT engines' device buffers. Only the detector's
+probability map and the recogniser's character probabilities come back for
+the contour search and CTC decode; thumbnails and the piece counter pull just
+the pack's own pixels. `/status` reports `frame_path` (`decoder->gpu`,
+`jpeg->gpu` or `cpu`) for the last read. Reading runs PP-OCRv4 (detector,
+recogniser; the orientation classifier's export is unusable, so each line is
+read both ways up) through TensorRT - `gpu.py` is the engine wrapper (ctypes
+against libcudart, no pip needed), `ppocr.py` the pipeline. Engines are built
+once on the box:
 
 ```bash
 models/build.sh          # ~20 min on the Orin Nano; writes models/*.engine
@@ -134,8 +150,11 @@ the range, picks the sharpest, and saves it. `python3 tests_ocr.py` checks
 locating, reading in all four orientations, matching, and the reader thread on
 a synthetic pack.
 
-While tuning, the reader writes the last 6 packs to `debug/packs/` (full frame
-with boxes plus the patch). Set `PROINSPECT_DEBUG=0` in the unit to stop that.
+While tuning, the reader writes the last 6 packs to `debug/packs/`:
+`pack_N.jpg` is the camera's own full-size JPEG untouched (what offline OCR
+tuning needs), `pack_N_vis.jpg` the frame at quarter size with the boxes drawn,
+`pack_N_patch.jpg` the patch that was read. Set `PROINSPECT_DEBUG=0` in the
+unit to stop that.
 
 ## How the appliance boots
 

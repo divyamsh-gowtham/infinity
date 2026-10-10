@@ -154,6 +154,18 @@ class TRTEngine:
             else:
                 self.outputs.append(rec)
 
+    def input_ptr(self, i=0):
+        """Device address of input `i`'s buffer (sized for the profile maximum)."""
+        return int(self.devmem[self.inputs[i]["name"]].value)
+
+    def _set_shape(self, rec, shape):
+        for d, lo, hi in zip(shape, rec["min_shape"], rec["max_shape"]):
+            if d < lo or d > hi:
+                raise ValueError("%s: shape %s outside profile %s..%s"
+                                 % (rec["name"], shape, rec["min_shape"], rec["max_shape"]))
+        if not self.ctx.set_input_shape(rec["name"], tuple(shape)):
+            raise ValueError("%s: set_input_shape(%s) refused" % (rec["name"], shape))
+
     def infer(self, *arrays):
         """
         Run one inference. Positional arrays map to the engine's inputs in
@@ -162,13 +174,21 @@ class TRTEngine:
         """
         for rec, arr in zip(self.inputs, arrays):
             a = np.ascontiguousarray(arr, dtype=rec["dtype"])
-            for d, lo, hi in zip(a.shape, rec["min_shape"], rec["max_shape"]):
-                if d < lo or d > hi:
-                    raise ValueError("%s: shape %s outside profile %s..%s"
-                                     % (rec["name"], a.shape, rec["min_shape"], rec["max_shape"]))
-            if not self.ctx.set_input_shape(rec["name"], tuple(a.shape)):
-                raise ValueError("%s: set_input_shape(%s) refused" % (rec["name"], a.shape))
+            self._set_shape(rec, a.shape)
             self.c.to_device(self.devmem[rec["name"]], a, self.stream)
+        return self._execute()
+
+    def infer_device(self, *shapes):
+        """
+        Run one inference on inputs that are already in device memory: the
+        caller wrote them at input_ptr(i) (NPP, another engine's output) and
+        passes each input's shape. Nothing crosses the bus except the result.
+        """
+        for rec, shape in zip(self.inputs, shapes):
+            self._set_shape(rec, tuple(int(d) for d in shape))
+        return self._execute()
+
+    def _execute(self):
         if not self.ctx.execute_async_v3(int(self.stream.value)):
             raise RuntimeError("execute_async_v3 failed")
         outs = []

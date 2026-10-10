@@ -47,13 +47,19 @@ def _strip_mask(hsv, c):
     return mask, dom
 
 
-def count_pieces(frame, pack, expected, cfg=None):
+def count_pieces(frame, pack, expected, cfg=None, origin=None):
+    """
+    `frame` may be the whole camera frame or just the pack's crop of it; with a
+    crop, `origin` = (ox, oy, full_w, full_h) says where it sits so the
+    returned boxes are still fractions of the full frame.
+    """
     c = dict(DEFAULTS)
     c.update(cfg or {})
-    H, W = frame.shape[:2]
+    ox, oy, W, H = origin if origin else (0, 0, frame.shape[1], frame.shape[0])
+    fh, fw = frame.shape[:2]
     x, y, w, h = pack
     x0, y0 = max(0, int(x)), max(0, int(y))
-    x1, y1 = min(W, int(x + w)), min(H, int(y + h))
+    x1, y1 = min(fw, int(x + w)), min(fh, int(y + h))
     out = {"pockets": 0, "count": 0, "missing": 0, "extra": 0, "blobs": [], "box": None,
            "error": "", "strip": None, "hue": None}
     if x1 - x0 < 16 or y1 - y0 < 16:
@@ -100,7 +106,7 @@ def count_pieces(frame, pack, expected, cfg=None):
         std = float(val[m].std())
         filled = (ms <= c["gum_sat_max"] and mv >= c["gum_val_min"]
                   and c["flat_std_max"] < std < c["foil_std_min"])
-        pockets.append({"x": round((bx + x0) / W, 4), "y": round((by + y0) / H, 4),
+        pockets.append({"x": round((bx + x0 + ox) / W, 4), "y": round((by + y0 + oy) / H, 4),
                         "w": round(bw / W, 4), "h": round(bh / H, 4),
                         "filled": bool(filled), "sat": round(ms, 1), "val": round(mv, 1), "std": round(std, 1),
                         "pieces": 1 if filled else 0})
@@ -125,9 +131,9 @@ def count_pieces(frame, pack, expected, cfg=None):
         "missing": (max(0, int(expected) - filled) if expected else len(pockets) - filled),
         "extra": max(0, filled - int(expected)) if expected else 0,
         "blobs": pockets, "hue": dom,
-        "strip": {"x": round((sx + x0) / W, 4), "y": round((sy + y0) / H, 4),
+        "strip": {"x": round((sx + x0 + ox) / W, 4), "y": round((sy + y0 + oy) / H, 4),
                   "w": round(sw / W, 4), "h": round(sh / H, 4)},
-        "box": {"x": round(x0 / W, 4), "y": round(y0 / H, 4),
+        "box": {"x": round((x0 + ox) / W, 4), "y": round((y0 + oy) / H, 4),
                 "w": round((x1 - x0) / W, 4), "h": round((y1 - y0) / H, 4)},
     })
     if expected and len(pockets) != int(expected):
@@ -135,17 +141,17 @@ def count_pieces(frame, pack, expected, cfg=None):
     return out
 
 
-def draw(frame, result):
+def draw(frame, result, origin=None):
     """The pack crop with every pocket boxed: green filled, red empty."""
-    H, W = frame.shape[:2]
+    ox, oy, W, H = origin if origin else (0, 0, frame.shape[1], frame.shape[0])
     b = result.get("box")
     if not b:
         return None
-    x0, y0 = int(b["x"] * W), int(b["y"] * H)
-    x1, y1 = int((b["x"] + b["w"]) * W), int((b["y"] + b["h"]) * H)
-    vis = frame[y0:y1, x0:x1].copy()
+    x0, y0 = int(b["x"] * W) - ox, int(b["y"] * H) - oy
+    x1, y1 = int((b["x"] + b["w"]) * W) - ox, int((b["y"] + b["h"]) * H) - oy
+    vis = frame[max(0, y0):max(0, y1), max(0, x0):max(0, x1)].copy()
     for p in result.get("blobs", []):
-        bx, by = int(p["x"] * W) - x0, int(p["y"] * H) - y0
+        bx, by = int(p["x"] * W) - ox - x0, int(p["y"] * H) - oy - y0
         col = (0, 180, 0) if p.get("filled") else (0, 0, 220)
         cv2.rectangle(vis, (bx, by), (bx + int(p["w"] * W), by + int(p["h"] * H)), col, 3)
         if not p.get("filled"):
