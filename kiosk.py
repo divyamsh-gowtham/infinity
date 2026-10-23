@@ -253,7 +253,7 @@ class Kiosk(Gtk.Window):
         for row in rows:
             row = (row + ["", "", "", ""])[:4]
             device, kind, state, connection = row
-            if kind in ("wifi", "802-3-ethernet") and device:
+            if kind in ("wifi", "ethernet", "802-3-ethernet") and device:
                 ip = ""
                 ip_result = subprocess.run(
                     ["/usr/sbin/ip", "-o", "-4", "addr", "show",
@@ -279,7 +279,7 @@ class Kiosk(Gtk.Window):
         )
         if active is None:
             active = next(
-                (d for d in devices if d["type"] == "802-3-ethernet"
+                (d for d in devices if d["type"] in ("ethernet", "802-3-ethernet")
                  and d["state"].startswith("connected")), None
             )
 

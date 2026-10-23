@@ -2705,7 +2705,7 @@ class Handler(BaseHTTPRequestHandler):
                 jpg = svc.reader.frame_jpg
             self._send(jpg if jpg else _placeholder("NO READ", "nothing read yet"), "image/jpeg")
 
-        elif path in ("/", "/index.html", "/recipes.html", "/run.html", "/diagnostics-ui", "/reports.html"):
+        elif path in ("/", "/index.html", "/recipes.html", "/run.html", "/diagnostics-ui", "/reports.html", "/network.html"):
             ui_dir = pathlib.Path(__file__).resolve().parent / "ui"
             filename = {
                 "/": "index.html",
@@ -2715,6 +2715,7 @@ class Handler(BaseHTTPRequestHandler):
                 "/run.html": "run.html",
                 "/diagnostics-ui": "diagnostics.html",
                 "/reports.html": "reports.html",
+                "/network.html": "network.html",
             }[path]
             page = ui_dir / filename
             try:
