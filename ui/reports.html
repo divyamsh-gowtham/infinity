@@ -1,0 +1,202 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ProInspect · Reports</title>
+<link rel="stylesheet" href="fonts.css">
+<link rel="stylesheet" href="app.css">
+<style>
+.reports-work{position:relative;z-index:1;flex:1;min-height:0;overflow-y:auto;padding:22px 24px 30px}
+.report-head{display:flex;align-items:flex-start;gap:16px;flex-wrap:wrap;margin-bottom:20px}
+.report-head h1{font-size:25px;letter-spacing:-.6px;margin:0}
+.report-head p{font-size:13px;color:var(--ink-dim);margin:6px 0 0}
+.report-actions{display:flex;gap:8px;margin-left:auto;flex-wrap:wrap}
+.rbtn{border:1px solid var(--line);background:var(--card);border-radius:8px;padding:9px 13px;cursor:pointer;font:inherit;font-size:12px}
+.rbtn.primary{background:var(--live);color:white;border-color:var(--live)}
+.rbtn:disabled{opacity:.45;cursor:not-allowed}
+.rsummary{display:grid;grid-template-columns:repeat(4,minmax(130px,1fr));gap:12px;margin-bottom:18px}
+.rcard,.rpanel{background:var(--card);border:1px solid var(--line);border-radius:var(--r);box-shadow:var(--sh-1)}
+.rcard{padding:16px 18px}
+.rlabel{font-family:var(--mono);font-size:9px;letter-spacing:.12em;text-transform:uppercase;color:var(--ink-dim)}
+.rvalue{font-size:28px;font-weight:600;letter-spacing:-.7px;margin-top:9px}
+.rnote{font-size:11px;color:var(--ink-dim);margin-top:4px}
+.rfilters{display:grid;grid-template-columns:repeat(6,minmax(110px,1fr));gap:10px;padding:15px;margin-bottom:16px}
+.rfield label{display:block;font-family:var(--mono);font-size:9px;letter-spacing:.08em;text-transform:uppercase;color:var(--ink-dim);margin-bottom:6px}
+.rfield input,.rfield select{width:100%;min-width:0;border:1px solid var(--line);border-radius:7px;padding:9px;background:var(--ground);color:var(--ink);font:inherit;font-size:12px}
+.rtable-head{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:15px 18px;border-bottom:1px solid var(--line-soft);flex-wrap:wrap}
+.rtable-head h2{font-size:14px;margin:0}
+.rtable-head span{font-size:11px;color:var(--ink-dim)}
+.rtable-wrap{overflow:auto}
+.rtable{width:100%;border-collapse:collapse;min-width:780px}
+.rtable th{text-align:left;font-family:var(--mono);font-size:9px;letter-spacing:.08em;text-transform:uppercase;color:var(--ink-dim);background:var(--ground);padding:12px 14px;white-space:nowrap}
+.rtable td{padding:13px 14px;border-top:1px solid var(--line-soft);font-size:12px}
+.rtable .empty{text-align:center;padding:44px 20px;color:var(--ink-dim);line-height:1.8}
+.rstatus{display:inline-block;border-radius:5px;padding:4px 7px;font-family:var(--mono);font-size:9px}
+.rstatus.pass{background:#e5f5ec;color:#176b43}
+.rstatus.fail{background:#fce9e7;color:#a52c25}
+.rstatus.none{background:#edf0f2;color:#58636c}
+.rhint{font-size:11px;color:var(--ink-dim);margin:13px 2px}
+@media(max-width:900px){.rsummary{grid-template-columns:repeat(2,minmax(0,1fr))}.rfilters{grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media(max-width:560px){.reports-work{padding:15px}.rfilters{grid-template-columns:repeat(2,minmax(0,1fr))}.report-actions{margin-left:0}.report-head h1{font-size:22px}}
+@media print{.topbar,.botbar,.report-actions,.rfilters,.rhint{display:none!important}.reports-work{overflow:visible;padding:0}.rcard,.rpanel{box-shadow:none;break-inside:avoid}body{background:white}}
+</style>
+</head>
+<body>
+<header class="topbar">
+  <a class="backbtn" href="index.html">‹ Home</a>
+  <div class="rule"></div>
+  <div class="station"><div class="t">Inspection Dashboard</div><div class="s">Reports &amp; production history</div></div>
+  <div class="spacer"></div>
+  <div class="brand"><img class="logo" src="logo-icon.png" alt=""><div class="wm">Pro<span>Inspect</span></div></div>
+</header>
+
+<main class="reports-work">
+  <div class="report-head">
+    <div><h1>Inspection reports</h1><p>Production batches, pack outcomes and inspection history.</p></div>
+    <div class="report-actions">
+      <button class="rbtn" id="clearFilters" type="button">Clear filters</button>
+      <button class="rbtn" id="exportCsv" type="button" disabled>Export CSV</button>
+      <button class="rbtn primary" id="printReport" type="button">Print report</button>
+    </div>
+  </div>
+
+  <section class="rsummary" aria-label="Inspection summary">
+    <article class="rcard"><div class="rlabel">Inspected packs</div><div class="rvalue" id="total">—</div><div class="rnote">Stored batch history</div></article>
+    <article class="rcard"><div class="rlabel">Passed</div><div class="rvalue" id="passed">—</div><div class="rnote">Recorded inspection results</div></article>
+    <article class="rcard"><div class="rlabel">Failed</div><div class="rvalue" id="failed">—</div><div class="rnote">Evidence-based results only</div></article>
+    <article class="rcard"><div class="rlabel">Yield</div><div class="rvalue" id="yield">—</div><div class="rnote">Passed packs divided by inspected packs</div></article>
+  </section>
+
+  <section class="rpanel rfilters" aria-label="Report filters">
+    <div class="rfield"><label for="batch">Batch number</label><input id="batch" placeholder="Search batch"></div>
+    <div class="rfield"><label for="product">Product</label><input id="product" placeholder="Product ID or name"></div>
+    <div class="rfield"><label for="recipe">Recipe</label><input id="recipe" placeholder="Recipe ID or name"></div>
+    <div class="rfield"><label for="operator">Operator</label><input id="operator" placeholder="Operator ID"></div>
+    <div class="rfield"><label for="fromDate">From date</label><input id="fromDate" type="date"></div>
+    <div class="rfield"><label for="toDate">To date</label><input id="toDate" type="date"></div>
+    <div class="rfield"><label for="verdict">Result</label><select id="verdict"><option value="">All results</option><option value="pass">Pass</option><option value="fail">Fail</option><option value="none">Not evaluated</option></select></div>
+  </section>
+
+  <section class="rpanel">
+    <div class="rtable-head"><h2>Batch history</h2><span id="rowCount">0 records</span></div>
+    <div class="rtable-wrap">
+      <table class="rtable">
+        <thead><tr><th>Batch number</th><th>Product</th><th>Recipe</th><th>Operator</th><th>Started</th><th>Packs</th><th>Passed</th><th>Failed</th><th>Status</th></tr></thead>
+        <tbody id="batchRows"><tr><td class="empty" colspan="9">No batch records have been loaded.</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+  <p class="rhint" id="reportMessage" role="status">Loading batch history…</p>
+</main>
+
+<footer class="botbar"><span class="st warn"><span class="d"></span>Reports</span><span class="spacer"></span><span class="by">ProInspect Systems</span></footer>
+<script>
+(function () {
+  'use strict';
+  var rows = [];
+  var fields = ['batch', 'product', 'recipe', 'operator', 'fromDate', 'toDate', 'verdict'];
+
+  function filteredRows() {
+    var value = function (id) { return document.getElementById(id).value.trim().toLowerCase(); };
+    return rows.filter(function (row) {
+      var date = row.started_at ? new Date(row.started_at * 1000) : null;
+      var day = date && !isNaN(date.getTime()) ? date.toISOString().slice(0, 10) : '';
+      return (!value('batch') || String(row.physical_batch_number || '').toLowerCase().includes(value('batch'))) &&
+        (!value('product') || String(row.product_id || '').toLowerCase().includes(value('product'))) &&
+        (!value('recipe') || String(row.recipe_id || '').toLowerCase().includes(value('recipe'))) &&
+        (!value('operator') || String(row.operator_id || '').toLowerCase().includes(value('operator'))) &&
+        (!value('fromDate') || (day && day >= value('fromDate'))) &&
+        (!value('toDate') || (day && day <= value('toDate'))) &&
+        (!value('verdict') || String(row.verdict || '').toLowerCase() === value('verdict'));
+    });
+  }
+
+  function refresh() {
+    var visible = filteredRows();
+    var total = visible.reduce(function (n, r) { return n + Number(r.inspected_packs || 0); }, 0);
+    var passed = visible.reduce(function (n, r) { return n + Number(r.passed || 0); }, 0);
+    var failed = visible.reduce(function (n, r) { return n + Number(r.failed || 0); }, 0);
+    document.getElementById('total').textContent = rows.length ? total : '—';
+    document.getElementById('passed').textContent = rows.length ? passed : '—';
+    document.getElementById('failed').textContent = rows.length ? failed : '—';
+    document.getElementById('yield').textContent = total ? (100 * passed / total).toFixed(1) + '%' : '—';
+    document.getElementById('rowCount').textContent = visible.length + ' records';
+    var tbody = document.getElementById('batchRows');
+    if (!visible.length) {
+      tbody.innerHTML = '<tr><td class="empty" colspan="9">' +
+        (rows.length ? 'No batches match these filters.' : 'No batch records have been loaded.') +
+        '</td></tr>';
+    } else {
+      tbody.replaceChildren();
+      visible.forEach(function (r) {
+        var tr = document.createElement('tr');
+        [r.physical_batch_number, r.product_id, r.recipe_id, r.operator_id,
+         r.started_at ? new Date(r.started_at * 1000).toLocaleString() : '',
+         r.inspected_packs, r.passed, r.failed, r.status].forEach(function (v) {
+          var td = document.createElement('td');
+          td.textContent = v == null ? '' : String(v);
+          tr.appendChild(td);
+        });
+        tbody.appendChild(tr);
+      });
+    }
+    document.getElementById('exportCsv').disabled = !visible.length;
+  }
+
+  fields.forEach(function (id) { document.getElementById(id).addEventListener('input', refresh); });
+  document.getElementById('clearFilters').addEventListener('click', function () {
+    fields.forEach(function (id) { document.getElementById(id).value = ''; });
+    refresh();
+  });
+  document.getElementById('printReport').addEventListener('click', function () { window.print(); });
+  document.getElementById('exportCsv').addEventListener('click', function () {
+    var visible = filteredRows();
+    if (!visible.length) return;
+    var columns = ['physical_batch_number', 'product_id', 'recipe_id', 'operator_id', 'started_at', 'inspected_packs', 'passed', 'failed', 'status'];
+    function csvCell(v) {
+      var s = v == null ? '' : String(v);
+      return '"' + s.replace(/"/g, '""') + '"';
+    }
+    var content = [columns.join(',')].concat(visible.map(function (r) {
+      return columns.map(function (k) { return csvCell(r[k]); }).join(',');
+    })).join('\r\n');
+    var url = URL.createObjectURL(new Blob([content], {type: 'text/csv;charset=utf-8;'}));
+    var a = document.createElement('a');
+    a.href = url; a.download = 'proinspect-reports.csv'; a.click();
+    URL.revokeObjectURL(url);
+  });
+  refresh();
+
+  fetch('/api/reports/batches', {cache: 'no-store'})
+    .then(function (response) {
+      if (!response.ok) throw new Error('Reports API returned ' + response.status);
+      return response.json();
+    })
+    .then(function (data) {
+      if (!data || data.ok !== true || !Array.isArray(data.batches)) {
+        throw new Error('Invalid Reports API response');
+      }
+      rows = data.batches;
+      refresh();
+
+      var message = document.getElementById('reportMessage');
+      var footerStatus = document.querySelector('.botbar .st');
+      if (rows.length) {
+        message.textContent = 'Connected · loaded ' + rows.length + ' batch records.';
+        if (footerStatus) footerStatus.textContent = 'Reports connected';
+      } else {
+        message.textContent =
+          'Connected · no historical batches found yet. Start a run to record Reports data.';
+        if (footerStatus) footerStatus.textContent = 'No batch records';
+      }
+    })
+    .catch(function (error) {
+      document.getElementById('reportMessage').textContent =
+        'Reports data could not be loaded. Check the service and Reports API.';
+      console.error('[reports] Could not load batches:', error);
+    });
+})();
+</script>
+</body>
+</html>

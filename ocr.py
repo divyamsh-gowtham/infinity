@@ -59,9 +59,33 @@ MAX_AREA_FRAC = 0.25
 # barcodes, or noise.
 MIN_BLOB_PX = 12
 MAX_BLOB_FRAC = 0.02
+# The illumination estimate in print_in is a Gaussian blur whose sigma grows
+# with the panel width. Above this sigma it is computed at reduced size (the
+# reduced blur keeps ILLUM_REDUCED_SIGMA), because the full-size blur cost grows with
+# the cube of the width: on a whole-pack crop of 2332x1749 (sigma 194) it took
+# 12.8 s and sat outside READ_BUDGET_S, which only gates the reads.
+ILLUM_MAX_SIGMA = 32.0
+ILLUM_REDUCED_SIGMA = 32.0
 
 
 # ---------------------------------------------------------------------- read
+def _illumination(img, sigma):
+    """
+    The slow-varying background of `img`: a Gaussian blur of `sigma`, done at
+    reduced size when the kernel would be huge. A blur that wide carries only
+    the low frequencies a box-reduced image keeps, so the result agrees with
+    the full-size blur to within a grey level, and the cost is bounded.
+    """
+    sigma = max(float(sigma), 3.0)
+    if sigma <= ILLUM_MAX_SIGMA:
+        return cv2.GaussianBlur(img, (0, 0), sigmaX=sigma)
+    k = int(sigma // ILLUM_REDUCED_SIGMA)
+    h, w = img.shape[:2]
+    small = cv2.resize(img, (max(1, w // k), max(1, h // k)), interpolation=cv2.INTER_AREA)
+    bg = cv2.GaussianBlur(small, (0, 0), sigmaX=sigma / k)
+    return cv2.resize(bg, (w, h), interpolation=cv2.INTER_LINEAR)
+
+
 def prepare(gray, rotate=0, upscale=None):
     """Rotate upright, upscale, flatten the lighting, binarise."""
     img = gray
@@ -81,7 +105,9 @@ def prepare(gray, rotate=0, upscale=None):
     if upscale > 1.01:
         img = cv2.resize(img, None, fx=upscale, fy=upscale, interpolation=cv2.INTER_CUBIC)
     # Divide out the slow-varying illumination: keeps glare from eating strokes.
-    bg = cv2.GaussianBlur(img, (0, 0), sigmaX=max(img.shape[1] // 14, 3))
+    # Bounded like print_in's: a whole-pack window (MAX_PREP_PX caps the
+    # upscale, not the size) made this a sigma-167 blur of 4 MP, ~10 s a read.
+    bg = _illumination(img, max(img.shape[1] // 14, 3))
     flat = cv2.divide(img, bg, scale=255)
     # Non-local means is worth it on small crops (foil texture) but is O(pixels
     # x window) and crawls past ~250k px; a median does the job on big ones.
@@ -296,7 +322,7 @@ def print_in(gray, box, pad=6):
     sub = gray[y:y + h, x:x + w]
     if sub.size < 64:
         return None
-    bg = cv2.GaussianBlur(sub, (0, 0), sigmaX=max(w // 12, 3))
+    bg = _illumination(sub, max(w // 12, 3))
     flat = cv2.divide(sub, bg, scale=255)
     dark = (flat < 190).astype(np.uint8)
     dark = cv2.morphologyEx(dark, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))

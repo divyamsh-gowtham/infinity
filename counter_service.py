@@ -31,7 +31,10 @@ import json
 import os
 import pathlib
 import queue
+import re
+import signal
 import subprocess
+import sys
 import threading
 import time
 from urllib.parse import unquote_plus
@@ -232,6 +235,11 @@ TRANSIT_MAX_SECONDS = 10.0         # a pack parked this long is read with what w
 # of the pack. Tesseract gets two attempts at most.
 GPU_ATTEMPTS = 6
 GPU_ATTEMPT_GAP = 0.2              # seconds between reads of the same pack
+# A further look at a pack is only queued while the reader has nothing
+# waiting: a look that would sit behind other looks reads a stale frame late,
+# and delays the next pack's first result. The first look of every pack and
+# the final look when the gate clears are always queued.
+READER_QUEUE = 4                   # looks waiting at most; the reader never holds more
 SHARP_FRACTION = 0.8               # a look is only worth firing on a frame near the sharpest seen
 PACK_PAD = 0.05                    # grow the pack box before locating print
 LEGIBLE_CONF = 35.0                # below this and not code-shaped: nothing legible
@@ -793,6 +801,7 @@ class GstCamera(threading.Thread):
         self.stop_flag = False
         self.proc = None             # kept for the supervisor's interface
         self.failed = False
+        self.fail_reason = ""        # why the hardware pipeline gave up (status)
         self._ring = collections.OrderedDict()     # pts -> raw jpeg
         self._full_ring = collections.OrderedDict()   # pts -> decoded NV12 sample (held, not copied)
         self.full = None                          # the latest decoded full-size sample
@@ -973,6 +982,7 @@ class GstCamera(threading.Thread):
             except Exception as exc:
                 print("[counter] gst pipeline refused: %s" % exc, flush=True)
                 self.failed = True
+                self.fail_reason = "pipeline refused: %s" % exc
                 self._publish(_placeholder("NO SIGNAL", "hardware pipeline refused"), False, str(exc))
                 return
             for name, cb in (("rawsink", self._on_raw), ("worksink", self._on_work),
@@ -1008,6 +1018,7 @@ class GstCamera(threading.Thread):
             pipe.set_state(Gst.State.NULL)
             if not got_any:
                 self.failed = True
+                self.fail_reason = err or "no frames"
                 self._publish(_placeholder("NO SIGNAL", err or "no frames"), False, err or "no frames")
                 return                     # supervisor falls back to the CPU path
             self._publish(_placeholder("NO SIGNAL", err or "reopening"), False, err or "reopening")
@@ -1037,8 +1048,16 @@ class Reader(threading.Thread):
         super().__init__(daemon=True)
         # Not `self.run`: that is the Thread method start() calls.
         self.runstate = runstate
-        self.q = queue.Queue(maxsize=4)
+        # Looks waiting to be read, in pack order. A deque (not queue.Queue)
+        # so stale extra looks can be discarded when a newer pack arrives.
+        self.q = collections.deque()
+        self.q_cond = threading.Condition()
+        self.dropped = 0             # extra looks discarded because the reader was behind
+        self.busy = False            # a look is being read right now
+        self.work_lock = threading.Lock()   # held while a look is read; close() waits on it
         self.lock = threading.Lock()
+        self.on_accepted_result = None
+        self.report_error = ""
         self.current = {"state": "idle", "n": 0}
         self.log = collections.deque(maxlen=6)
         self.thumbs = collections.OrderedDict()      # n -> jpeg bytes
@@ -1053,6 +1072,7 @@ class Reader(threading.Thread):
         self.gpu = None              # a ppocr.PPOCR when the engines are built
         self.engine_name = "tesseract"
         self.frame_path = ""         # how the last frame reached the reader (status)
+        self.fallback = ""           # last reason a GPU step fell back to the CPU (status)
         self.code_window = None      # {"x","y","w","h"} as fractions of the pack box
 
     def clear(self):
@@ -1065,41 +1085,93 @@ class Reader(threading.Thread):
     def submit(self, n, attempt, jpg, track, sharp, nv12=None):
         """
         Queue one frame for pack n: the camera's JPEG and, from the hardware
-        path, the decoded frame (bytes, w, h). Drops the oldest job if the
-        reader is behind.
+        path, the decoded frame (bytes, w, h).
+
+        The first look at a pack is what the operator is waiting for, so it is
+        never discarded. Extra looks (attempt > 1) only improve a result that
+        already exists: when a newer pack arrives they are dropped from the
+        queue, and when the queue is full the oldest extra look goes first.
+        Every drop is counted (status: ocr_dropped), never silent.
         """
         job = {"n": n, "attempt": attempt, "jpg": jpg, "nv12": nv12, "track": track, "sharp": sharp,
                "at": time.time()}
-        try:
-            self.q.put_nowait(job)
-        except queue.Full:
-            try:
-                self.q.get_nowait()
-            except queue.Empty:
-                pass
-            try:
-                self.q.put_nowait(job)
-            except queue.Full:
-                return
+        dropped = 0
+        with self.q_cond:
+            if attempt == 1:
+                keep = [j for j in self.q if j["n"] >= n or j["attempt"] == 1]
+                dropped += len(self.q) - len(keep)
+                self.q = collections.deque(keep)
+            while len(self.q) >= READER_QUEUE:
+                extra = [j for j in self.q if j["attempt"] > 1]
+                victim = extra[0] if extra else self.q[0]
+                self.q.remove(victim)
+                dropped += 1
+            self.q.append(job)
+            self.q_cond.notify()
+            waiting = len(self.q)
         with self.lock:
-            self.pending = self.q.qsize()
-            if self.current.get("n") != n or self.current.get("state") != "done":
+            self.dropped += dropped
+            self.pending = waiting
+            # the panel follows the newest pack; a straggler look at an older
+            # one is read but never takes the panel back
+            if n >= (self.current.get("n") or 0) and (self.current.get("n") != n or self.current.get("state") != "done"):
                 self.current = {"state": "reading", "n": n, "attempt": attempt}
+
+    def backlog(self):
+        """Looks waiting in the queue (not counting the one being read)."""
+        with self.q_cond:
+            return len(self.q)
+
+    def _next(self):
+        with self.q_cond:
+            while not self.q:
+                self.q_cond.wait()
+            job = self.q.popleft()
+            waiting = len(self.q)
+        with self.lock:
+            self.pending = waiting
+        return job
 
     def run(self):
         while True:
-            job = self.q.get()
+            job = self._next()
+            with self.lock:
+                self.busy = True
             try:
-                self._process(job)
+                with self.work_lock:
+                    self._process(job)
             except Exception as exc:
                 print("[reader] pack %d failed: %s" % (job["n"], exc), flush=True)
                 with self.lock:
-                    self.current = {"state": "done", "n": job["n"], "attempt": job["attempt"],
-                                    "text": "", "lines": [], "fields": {}, "conf": 0.0,
-                                    "error": str(exc), "ms": 0, "match": ocr.compare("", "")}
+                    if self.current.get("n", 0) <= job["n"]:
+                        self.current = {"state": "done", "n": job["n"], "attempt": job["attempt"],
+                                        "text": "", "lines": [], "fields": {}, "conf": 0.0,
+                                        "error": str(exc), "ms": 0, "match": ocr.compare("", "")}
             finally:
+                waiting = self.backlog()
                 with self.lock:
-                    self.pending = self.q.qsize()
+                    self.pending = waiting
+                    self.busy = False
+
+    def close(self):
+        """
+        Release the GPU engines (device and mapped host memory), after the
+        look being read has finished: freeing buffers under a running
+        inference would crash the exit. A look that does not finish in time
+        leaves the buffers to the OS, which reclaims them with the process.
+        """
+        eng, self.gpu = self.gpu, None
+        if eng is None:
+            return
+        if not self.work_lock.acquire(timeout=5.0):
+            print("[reader] close: a read is still running, leaving its buffers to the OS", flush=True)
+            return
+        try:
+            eng.close()
+        except Exception:
+            pass
+        finally:
+            self.work_lock.release()
 
     def _frame_of(self, job):
         """
@@ -1115,6 +1187,7 @@ class Reader(threading.Thread):
                 self.frame_path = "decoder->gpu"
                 return gpuimg.DevImage.from_nv12(data, w, h), None
             except Exception as exc:
+                self.fallback = "NV12 upload failed: %s" % exc
                 print("[reader] NV12 upload failed, decoding JPEG: %s" % exc, flush=True)
         frame = cv2.imdecode(np.frombuffer(job["jpg"], np.uint8), cv2.IMREAD_COLOR)
         if frame is None:
@@ -1124,6 +1197,7 @@ class Reader(threading.Thread):
                 self.frame_path = "jpeg->gpu"
                 return gpuimg.DevImage.upload(frame), frame
             except Exception as exc:
+                self.fallback = "GPU upload failed: %s" % exc
                 print("[reader] GPU upload failed: %s" % exc, flush=True)
         self.frame_path = "cpu"
         return None, frame
@@ -1234,6 +1308,7 @@ class Reader(threading.Thread):
             r["all_lines"] = list(r.get("all_lines") or []) + [l for l in (full.get("all_lines") or [])
                                                              if l not in (r.get("all_lines") or [])]
             if r["error"].startswith("gpu ocr failed"):
+                self.fallback = r["error"]
                 print("[reader] %s - falling back to tesseract for this pack" % r["error"], flush=True)
                 r = None
         if r is None:
@@ -1297,6 +1372,12 @@ class Reader(threading.Thread):
         # this only removes misreads, it cannot pass a wrong pack.
         expected = run.get("expected", "")
         with self.lock:
+            saved_seen = None
+            if self.seen["n"] > job["n"]:
+                # a late look at an earlier pack: judged on its own, it must
+                # not reset what has been seen of the pack now on the line
+                saved_seen = self.seen
+                self.seen = {"n": job["n"], "lot": set(), "dates": set(), "time": set(), "bn": set(), "kw": {}}
             if self.seen["n"] != job["n"]:
                 self.seen = {"n": job["n"], "lot": set(), "dates": set(), "time": set(), "bn": set(), "kw": {}}
             f = result.get("fields") or {}
@@ -1316,6 +1397,8 @@ class Reader(threading.Thread):
                 self.seen["time"].add(f["time"])
             self.seen["dates"].update(f.get("dates") or [])
             seen = self.seen
+            if saved_seen is not None:
+                self.seen = saved_seen
         if expected:
             ef = ocr.find_codes(expected)
             bad = []
@@ -1383,7 +1466,10 @@ class Reader(threading.Thread):
                 return (1 if v.get("state") == "pass" else 0, 1 if v.get("batch") else 0,
                         1 if (m.get("checked") and m.get("ok")) else 0,
                         x.get("code_score", 0) or 0, x.get("conf", 0) or 0)
-            better = (not same_pack) or rank(result) > rank(cur)
+            # A look at an earlier pack that lands after a newer pack has been
+            # published never displaces the newer pack on the panel.
+            stale = (cur.get("n") or 0) > job["n"]
+            better = (not stale) and ((not same_pack) or rank(result) > rank(cur))
             if better:
                 self.current = result
                 if thumb is not None:
@@ -1400,6 +1486,8 @@ class Reader(threading.Thread):
                 else:
                     self.log.append(entry)
             publish = better
+            if publish:
+                self._report_accepted(result, run, job["at"])
 
         if DEBUG_ON and publish:
             self._debug_save(job["n"], dev if dev is not None else frame, (px, py, pw, ph), r, thumb, raw=job["jpg"])
@@ -1453,7 +1541,8 @@ class Reader(threading.Thread):
             # among those, the one with the fewest gums - glare on torn foil
             # invents a gum, nothing ever hides a real one.
             prev = cur.get("count") or {}
-            better = (not same_pack) or (r["pockets"], -r["count"]) > (prev.get("pockets", -1), -prev.get("count", 99))
+            stale = (cur.get("n") or 0) > job["n"]
+            better = (not stale) and ((not same_pack) or (r["pockets"], -r["count"]) > (prev.get("pockets", -1), -prev.get("count", 99)))
             if better:
                 self.current = result
                 if thumb is not None:
@@ -1466,6 +1555,8 @@ class Reader(threading.Thread):
                     self.log[-1] = entry
                 else:
                     self.log.append(entry)
+        if better:
+            self._report_accepted(result, run, job["at"])
         if DEBUG_ON and better:
             self._debug_save(job["n"], frame, pack, {"box": r.get("box"), "text": text}, thumb, raw=job["jpg"])
         print("[reader] pack %d count: %s (%d ms)" % (job["n"], text, result["ms"]), flush=True)
@@ -1507,12 +1598,30 @@ class Reader(threading.Thread):
         except Exception as exc:
             print("[reader] debug save failed: %s" % exc, flush=True)
 
+    def _report_accepted(self, result, run, inspected_at):
+        callback = self.on_accepted_result
+        if callback is None:
+            return
+        payload = dict(result)
+        payload["_report_inspected_at"] = float(inspected_at)
+        try:
+            callback(payload, dict(run))
+        except Exception as exc:
+            self.report_error = str(exc)
+            print("[reports] callback error: %s" % exc, flush=True)
+
     def status(self):
         with self.lock:
             cur = dict(self.current)
+            gpu = self.gpu
             return {"ocr": cur, "ocr_log": list(self.log), "ocr_pending": self.pending,
+                    "ocr_dropped": self.dropped, "ocr_busy": self.busy,
                     "rotate_hint": self.rotate_hint, "ocr_engine": self.engine_name,
-                    "frame_path": self.frame_path}
+                    "frame_path": self.frame_path,
+                    # how the engines' outputs reach the CPU, and the last
+                    # reason a GPU step fell back to the CPU ("" when none)
+                    "gpu_io": (getattr(gpu, "io_mode", "") if gpu is not None else ""),
+                    "ocr_fallback": self.fallback}
 
     def thumb(self, n=None):
         with self.lock:
@@ -1540,6 +1649,16 @@ class Service:
         self.sensor_trigger_enabled = self.proximity.enabled and self.proximity.available
         self.counter.on_count = None if self.sensor_trigger_enabled else self.run.bump
         self.reader = Reader(self.run)
+        from reports_integration import ReportsIntegration
+        self.reports = ReportsIntegration("/mnt/proinspect-data/proinspect.db")
+        self._reports_initialized = False
+        self.reports_error = ""
+        self.reports_queue = queue.Queue(maxsize=1000)
+        self._reports_run_key = None
+        self._reports_switching = False
+        self.reader.on_accepted_result = self._queue_report_result
+        threading.Thread(target=self._reports_worker, daemon=True).start()
+        self._ensure_reports_batch(self.run.snapshot())
         self._load_gpu_ocr()
         self.reader.start()
         snap0 = self.run.snapshot()
@@ -1552,6 +1671,7 @@ class Service:
                 self.run.start(snap0["product"], snap0["recipe"], expected=expected, rotate=rotate)
         self.transit = None          # the pack currently being watched for a read
         self.gst_failed = False
+        self.gst_reason = ""         # why capture is on the CPU path (status), "" when it is not
         if self.counter.load_reference(BELT_FILE):
             print("[counter] loaded belt reference %s" % BELT_FILE, flush=True)
         else:
@@ -1569,6 +1689,11 @@ class Service:
         self.focus_progress = 0.0
         threading.Thread(target=self._supervise, daemon=True).start()
 
+    def close(self):
+        """Release the GPU engines and the GPIO line; safe to call twice."""
+        self.reader.close()
+        self.proximity.close()
+
     def _load_gpu_ocr(self):
         if ppocr is None or not ppocr.available():
             print("[counter] reader: tesseract (no TensorRT engines in models/ - run models/build.sh)",
@@ -1581,7 +1706,12 @@ class Service:
             print("[counter] reader: PP-OCRv4 on TensorRT, engines loaded in %.1fs" % (time.time() - t0),
                   flush=True)
         except Exception as exc:
+            self.reader.fallback = "GPU OCR failed to load: %s" % exc
             print("[counter] GPU OCR failed to load, using tesseract: %s" % exc, flush=True)
+        else:
+            if self.reader.gpu.io_mode != "zero-copy":
+                print("[counter] reader: engine outputs on the copy path (%s)" % self.reader.gpu.io_reason,
+                      flush=True)
 
     # -- camera controls -----------------------------------------------------
     @staticmethod
@@ -1972,19 +2102,124 @@ class Service:
             self._relearn_belt_when_clear()
             print("[counter] camera for %s: %s" % (product, over or "machine defaults"), flush=True)
 
+    def _reports_key(self, snap):
+        if not snap or not snap.get("active"):
+            return None
+        return (
+            str(snap.get("product", "")),
+            str(snap.get("recipe", "")),
+            float(snap.get("started_at") or 0),
+        )
+
+    def _ensure_reports_batch(self, snap):
+        key = self._reports_key(snap)
+        if key is None:
+            return
+        try:
+            if not self._reports_initialized:
+                self.reports.initialize()
+                self._reports_initialized = True
+            self.reports.start_batch(
+                product_id=str(snap.get("product", "")),
+                recipe_id=str(snap.get("recipe", "")),
+                started_at=snap.get("started_at"),
+            )
+            self._reports_run_key = key
+            self.reports_error = ""
+        except Exception as exc:
+            self.reports_error = str(exc)
+            self._reports_run_key = None
+            print("[reports] batch initialization failed: %s" % exc, flush=True)
+
+    def _queue_report_result(self, result, snap):
+        # Drop late callbacks during run transitions rather than assigning
+        # an old inspection to a new product/recipe batch.
+        if self._reports_switching or self._reports_run_key is None:
+            return
+        if not snap.get("active"):
+            return
+        if self._reports_key(snap) != self._reports_run_key:
+            return
+        current = self.run.snapshot()
+        if not current.get("active"):
+            return
+        if self._reports_key(current) != self._reports_run_key:
+            return
+        try:
+            self.reports_queue.put_nowait((dict(result), dict(snap)))
+        except queue.Full:
+            self.reports_error = "Reports queue full; inspection result not recorded"
+            print("[reports] " + self.reports_error, flush=True)
+
+    def _reports_worker(self):
+        while True:
+            item = self.reports_queue.get()
+            try:
+                if item is None:
+                    return
+                result, snap = item
+                # Batch changes are performed by the run lifecycle only.
+                # The lifecycle drains this queue before rotating or closing.
+                verdict = result.get("verdict") or {}
+                state = str(verdict.get("state", "none")).lower()
+                if state not in ("pass", "fail"):
+                    continue
+                self.reports.record_accepted_result(
+                    pack_number=int(result.get("n", 0)),
+                    verdict=state,
+                    product_id=str(snap.get("product", "")),
+                    recipe_id=str(snap.get("recipe", "")),
+                    inspected_at=result.get("_report_inspected_at"),
+                    expected_fields=snap.get("expected") or {},
+                    actual_fields=result.get("fields") or {},
+                    ocr_text=str(result.get("text", "")),
+                    confidence=result.get("conf"),
+                    rejection_reason=str(verdict.get("evidence", "")) if state == "fail" else "",
+                    evidence=str(verdict.get("evidence", "")),
+                    engine=str(result.get("engine", result.get("via", ""))),
+                    duration_ms=result.get("ms"),
+                )
+                self.reports_error = ""
+            except Exception as exc:
+                self.reports_error = str(exc)
+                print("[reports] write failed: %s" % exc, flush=True)
+            finally:
+                self.reports_queue.task_done()
+
+    def stop_run(self):
+        self._reports_switching = True
+        try:
+            snap = self.run.snapshot()
+            self.run.stop()
+            if hasattr(self, "reports_queue"):
+                self.reports_queue.join()
+            if self._reports_initialized:
+                self.reports.close_batch()
+            self._reports_run_key = None
+            return self.run.snapshot()
+        finally:
+            self._reports_switching = False
+
     def start_run(self, product, recipe):
-        expected, rotate = self.catalogue_lookup(product, recipe)
-        prev = self.run.snapshot().get("product", "")
-        snap, new = self.run.start(product, recipe, expected=expected, rotate=rotate)
-        self._load_code_window(product)
-        self._load_batches(product)
-        if new or product != prev:
-            self._product_camera(product)
-        if new:
-            self.reader.clear()
-            self.reader.rotate_hint = rotate
-            self.transit = None
-        return snap
+        self._reports_switching = True
+        try:
+            # Drain queued writes before changing the active Reports batch.
+            self.reports_queue.join()
+            expected, rotate = self.catalogue_lookup(product, recipe)
+            prev = self.run.snapshot().get("product", "")
+            snap, new = self.run.start(product, recipe, expected=expected, rotate=rotate)
+            self._load_code_window(product)
+            self._load_batches(product)
+            if new or product != prev:
+                self._product_camera(product)
+            if new:
+                self.reader.clear()
+                self.reader.rotate_hint = rotate
+                self.transit = None
+            self._ensure_reports_batch(snap)
+            return snap
+        finally:
+            self._reports_switching = False
 
     # -- camera --------------------------------------------------------------
     def _on_frame(self, jpg, now):
@@ -2091,7 +2326,7 @@ class Service:
             if tr["fired"] == 0 and tr["inside"] >= INSIDE_FRAMES and sharp_enough:
                 self._fire(tr, 1, now)
             elif (gpu and 0 < tr["fired"] < max_attempts and sharp_enough
-                  and now - tr["fired_at"] >= GPU_ATTEMPT_GAP):
+                  and now - tr["fired_at"] >= GPU_ATTEMPT_GAP and self.reader.backlog() == 0):
                 # Another look at the same pack, on THIS frame if it is among
                 # the sharpest so far: a blurred entering frame is a wasted
                 # read, a still frame mid-transit is the one that reads.
@@ -2135,7 +2370,9 @@ class Service:
             if cam is None or not cam.is_alive():
                 if cam is not None and getattr(cam, "failed", False) and not self.gst_failed:
                     self.gst_failed = True
-                    print("[counter] hardware pipeline failed - using the CPU capture path", flush=True)
+                    self.gst_reason = getattr(cam, "fail_reason", "") or "hardware pipeline failed"
+                    print("[counter] hardware pipeline failed (%s) - using the CPU capture path"
+                          % self.gst_reason, flush=True)
                 found = list_cameras()
                 if found:
                     pick = self._pick_camera(found)
@@ -2173,6 +2410,7 @@ class Service:
                    "camera_match": self._camera_matches(cam.info, self.want_camera) if cam else False,
                    "width": CAM_W, "height": CAM_H, "serve": [SERVE_W, SERVE_H],
                    "path": cs.get("path", "cpu"),
+                   "fallback": self.gst_reason,
                    "focus": self.camera_controls.get("focus_absolute"),
                    "focusing": self.focusing,
                    "focus_progress": round(self.focus_progress, 2)})
@@ -2237,6 +2475,78 @@ poll();
 </script>""").encode("utf-8")
 
 
+# Lightweight, cached Jetson telemetry. Independent of counting/OCR.
+class _Diagnostics:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.history = collections.deque(maxlen=120)
+        self.latest = {}
+        self.stop = threading.Event()
+        self.thread = threading.Thread(target=self._worker, daemon=True)
+        self.thread.start()
+
+    @staticmethod
+    def _parse(line):
+        sample = {"time": time.time()}
+        cpu = re.search(r"CPU\s+\[([^\]]*)\]", line)
+        if cpu:
+            values = [float(x) for x in re.findall(r"(\d+(?:\.\d+)?)%@", cpu.group(1))]
+            if values:
+                sample["cpu_util"] = round(sum(values) / len(values), 1)
+        gpu = re.search(r"GR3D_FREQ\s+(\d+(?:\.\d+)?)%", line)
+        if gpu:
+            sample["gpu_util"] = float(gpu.group(1))
+        for key, pattern in (
+            ("cpu_temp", r"\bcpu@([\d.]+)C"),
+            ("gpu_temp", r"\bgpu@([\d.]+)C"),
+        ):
+            match = re.search(pattern, line, re.IGNORECASE)
+            if match:
+                sample[key] = float(match.group(1))
+        return sample if len(sample) > 1 else None
+
+    def _worker(self):
+        while not self.stop.is_set():
+            proc = None
+            try:
+                proc = subprocess.Popen(
+                    ["/usr/bin/tegrastats", "--interval", "1000"],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    bufsize=1,
+                )
+                while not self.stop.is_set():
+                    line = proc.stdout.readline()
+                    if not line:
+                        break
+                    sample = self._parse(line)
+                    if sample:
+                        with self.lock:
+                            self.latest = sample
+                            self.history.append(sample.copy())
+            except Exception as exc:
+                print("[diagnostics] telemetry unavailable: %s" % exc, flush=True)
+            finally:
+                if proc is not None and proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=1)
+                    except Exception:
+                        proc.kill()
+            self.stop.wait(2)
+
+    def snapshot(self):
+        with self.lock:
+            return {
+                "current": self.latest.copy(),
+                "history": list(self.history),
+            }
+
+
+DIAGNOSTICS = _Diagnostics()
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -2259,7 +2569,10 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("Access-Control-Allow-Origin", "*")
         self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass                        # the panel closed its poll early; nothing to report
 
     def _json(self, obj, code=200):
         self._send(json.dumps(obj).encode(), "application/json", code)
@@ -2274,6 +2587,36 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/status":
             self._json(svc.status())
+        elif path == "/diagnostics":
+            self._json(DIAGNOSTICS.snapshot())
+            
+        elif path == "/api/reports/batches":
+            db_path = pathlib.Path("/mnt/proinspect-data/proinspect.db")
+            if not db_path.exists():
+                self._json({"ok": True, "batches": []})
+            else:
+                try:
+                    from reports_db import ReportsDB
+                    db = ReportsDB(str(db_path))
+                    self._json({"ok": True, "batches": db.list_batches(limit=500)})
+                except Exception as exc:
+                    self._json({"ok": False, "error": str(exc)}, 503)
+        elif path.startswith("/products/"):
+            import mimetypes
+            from pathlib import PurePosixPath
+
+            name = path[len("/products/"):]
+            if not name or "/" in name or name in (".", ".."):
+                self._json({"ok": False, "error": "not found"}, 404)
+            else:
+                image_path = pathlib.Path(__file__).resolve().parent / "ui" / "products" / name
+                if image_path.is_file() and image_path.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp"):
+                    self._send(
+                        image_path.read_bytes(),
+                        mimetypes.guess_type(str(image_path))[0] or "application/octet-stream"
+                    )
+                else:
+                    self._json({"ok": False, "error": "not found"}, 404)
 
         elif path == "/snapshot.jpg":
             cam = svc.camera()
@@ -2310,7 +2653,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"ok": True, "run": svc.start_run(p.get("product", "")[:80],
                                                           p.get("recipe", "")[:80])})
         elif path == "/run/stop":
-            self._json({"ok": True, "run": svc.run.stop()})
+            self._json({"ok": True, "run": svc.stop_run()})
         elif path == "/run/reset":
             svc.reader.clear()
             svc.transit = None
@@ -2362,14 +2705,56 @@ class Handler(BaseHTTPRequestHandler):
                 jpg = svc.reader.frame_jpg
             self._send(jpg if jpg else _placeholder("NO READ", "nothing read yet"), "image/jpeg")
 
-        elif path == "/":
-            self._send(PAGE, "text/html; charset=utf-8")
+        elif path in ("/", "/index.html", "/recipes.html", "/run.html", "/diagnostics-ui", "/reports.html"):
+            ui_dir = pathlib.Path(__file__).resolve().parent / "ui"
+            filename = {
+                "/": "index.html",
+                "/index.html": "index.html",
+                "/products.html": "products.html",
+                "/recipes.html": "recipes.html",
+                "/run.html": "run.html",
+                "/diagnostics-ui": "diagnostics.html",
+                "/reports.html": "reports.html",
+            }[path]
+            page = ui_dir / filename
+            try:
+                self._send(page.read_bytes(), "text/html; charset=utf-8")
+            except OSError:
+                self._json({"ok": False, "error": "UI page unavailable"}, 500)
+        elif path in ("/app.css", "/fonts.css", "/app.js", "/logo-icon.png",
+                      "/data/products.json", "/products.html"):
+            ui_dir = pathlib.Path(__file__).resolve().parent / "ui"
+            relative = {
+                "/app.css": "app.css",
+                "/fonts.css": "fonts.css",
+                "/app.js": "app.js",
+                "/logo-icon.png": "logo-icon.png",
+                "/data/products.json": "data/products.json",
+                "/products.html": "products.html",
+            }[path]
+            asset = ui_dir / relative
+            content_types = {
+                ".css": "text/css; charset=utf-8",
+                ".js": "application/javascript; charset=utf-8",
+                ".png": "image/png",
+                ".json": "application/json; charset=utf-8",
+                ".html": "text/html; charset=utf-8",
+            }
+            try:
+                self._send(asset.read_bytes(), content_types[asset.suffix])
+            except OSError:
+                self._json({"ok": False, "error": "UI asset unavailable"}, 404)
+
         else:
             self._json({"ok": False, "error": "not found"}, 404)
 
 
 if __name__ == "__main__":
     SVC = Service()
+    atexit.register(SVC.close)
+    # systemd stops the unit with SIGTERM: turn it into a normal exit so the
+    # engines and the GPIO line are released by the hooks above.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     srv = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
     srv.daemon_threads = True
     print("[counter] serving on http://0.0.0.0:%d/" % PORT, flush=True)

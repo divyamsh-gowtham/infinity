@@ -1,0 +1,248 @@
+
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ProInspect Diagnostics</title>
+<style>
+:root {
+  color-scheme: dark;
+  background: #10151d;
+  color: #e7edf5;
+  font-family: Arial, sans-serif;
+}
+* { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+}
+
+body {
+  padding: 12px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.navigation {
+  flex: 0 0 auto;
+}
+
+.nav-button {
+  padding: 9px 20px;
+  border: 1px solid #2563eb;
+  border-radius: 8px;
+  background: #2563eb;
+  color: #fff;
+  font-size: 16px;
+  font-weight: 700;
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+
+header {
+  flex: 0 0 auto;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 2px;
+}
+
+h1 {
+  font-size: 23px;
+  margin: 0;
+}
+
+#connection {
+  font-size: 13px;
+  color: #aab8ca;
+  text-align: right;
+}
+
+.grid {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-rows: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.card {
+  background: #19222e;
+  border: 1px solid #2b394a;
+  border-radius: 10px;
+  padding: 12px 16px;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.card h2 {
+  font-size: 15px;
+  margin: 0 0 4px;
+}
+
+.value {
+  font-size: 25px;
+  font-weight: 700;
+  margin: 2px 0 4px;
+}
+
+canvas {
+  display: block;
+  width: 100%;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+@media (max-width: 700px) {
+  body { padding: 8px; gap: 7px; }
+  h1 { font-size: 18px; }
+  .grid { gap: 7px; }
+  .card { padding: 8px; }
+  .card h2 { font-size: 13px; }
+  .value { font-size: 20px; }
+  .nav-button { padding: 8px 14px; font-size: 14px; }
+  #connection { font-size: 11px; }
+}
+</style>
+</head>
+<body>
+
+<nav class="navigation">
+  <button type="button" class="nav-button"
+    onclick="window.location.href='/'">⌂ Home</button>
+</nav>
+
+<header>
+  <h1>ProInspect — System Diagnostics</h1>
+  <div id="connection">Waiting for telemetry…</div>
+</header>
+
+<main class="grid">
+  <section class="card">
+    <h2>CPU Temperature</h2>
+    <div class="value" id="cpuTemp">— °C</div>
+    <canvas id="cpuTempGraph"></canvas>
+  </section>
+  <section class="card">
+    <h2>GPU Temperature</h2>
+    <div class="value" id="gpuTemp">— °C</div>
+    <canvas id="gpuTempGraph"></canvas>
+  </section>
+  <section class="card">
+    <h2>CPU Utilization</h2>
+    <div class="value" id="cpuUtil">— %</div>
+    <canvas id="cpuUtilGraph"></canvas>
+  </section>
+  <section class="card">
+    <h2>GPU Utilization</h2>
+    <div class="value" id="gpuUtil">— %</div>
+    <canvas id="gpuUtilGraph"></canvas>
+  </section>
+</main>
+
+<script>
+const limit = 120;
+
+const graphs = {
+  cpuTemp: {canvas:'cpuTempGraph',value:'cpuTemp',label:'°C',max:100,data:[]},
+  gpuTemp: {canvas:'gpuTempGraph',value:'gpuTemp',label:'°C',max:100,data:[]},
+  cpuUtil: {canvas:'cpuUtilGraph',value:'cpuUtil',label:'%',max:100,data:[]},
+  gpuUtil: {canvas:'gpuUtilGraph',value:'gpuUtil',label:'%',max:100,data:[]}
+};
+
+function draw(g) {
+  const c = document.getElementById(g.canvas);
+  const ctx = c.getContext('2d');
+  const w = c.clientWidth;
+  const h = c.clientHeight;
+  if (!w || !h) return;
+
+  const dpr = window.devicePixelRatio || 1;
+  c.width = Math.round(w * dpr);
+  c.height = Math.round(h * dpr);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+
+  const l = 34, r = 8, t = 10, b = 20;
+  const pw = w - l - r, ph = h - t - b;
+
+  ctx.font = '11px Arial';
+  ctx.lineWidth = 1;
+
+  for (let n = 0; n <= 4; n++) {
+    const y = t + ph * n / 4;
+    ctx.strokeStyle = '#344252';
+    ctx.beginPath();
+    ctx.moveTo(l, y);
+    ctx.lineTo(w - r, y);
+    ctx.stroke();
+    ctx.fillStyle = '#9baabd';
+    ctx.fillText(String(Math.round(g.max * (1 - n / 4))), 2, y + 4);
+  }
+
+  if (!g.data.length) return;
+
+  ctx.strokeStyle = '#63b3ed';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+
+  g.data.forEach((v, i) => {
+    const x = l + (g.data.length === 1 ? pw : pw * i / (limit - 1));
+    const y = t + ph * (1 - v / g.max);
+    if (i === 0) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
+  });
+
+  ctx.stroke();
+  ctx.fillStyle = '#9baabd';
+  ctx.fillText('Older', l, h - 4);
+  ctx.fillText('Now', w - 32, h - 4);
+}
+
+function add(g, v) {
+  if (typeof v !== 'number' || !Number.isFinite(v)) return;
+
+  g.data.push(Math.max(0, Math.min(g.max, v)));
+  if (g.data.length > limit) g.data.shift();
+
+  document.getElementById(g.value).textContent = v.toFixed(1) + ' ' + g.label;
+  draw(g);
+}
+
+async function poll() {
+  try {
+    const r = await fetch('/diagnostics', {cache:'no-store'});
+    if (!r.ok) throw Error('HTTP ' + r.status);
+
+    const j = await r.json();
+    const d = j.current || {};
+
+    add(graphs.cpuTemp, d.cpu_temp);
+    add(graphs.gpuTemp, d.gpu_temp);
+    add(graphs.cpuUtil, d.cpu_util);
+    add(graphs.gpuUtil, d.gpu_util);
+
+    document.getElementById('connection').textContent =
+      'Telemetry connected · ' + new Date().toLocaleTimeString();
+  } catch (e) {
+    document.getElementById('connection').textContent =
+      'Waiting for telemetry · ' + e.message;
+  }
+}
+
+window.addEventListener('resize', () => Object.values(graphs).forEach(draw));
+poll();
+setInterval(poll, 1000);
+</script>
+</body>
+</html>

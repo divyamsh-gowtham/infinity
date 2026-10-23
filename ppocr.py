@@ -154,6 +154,25 @@ class PPOCR:
         self.rec_max_w = self.rec.inputs[0]["max_shape"][3]
         self.last = {}
 
+    @property
+    def io_mode(self):
+        """How the engines' outputs reach the CPU: zero-copy or copy (see gpu.py)."""
+        modes = {e.io_mode for e in (self.det, self.rec, self.cls) if e is not None}
+        return "zero-copy" if modes == {"zero-copy"} else "copy"
+
+    @property
+    def io_reason(self):
+        return "; ".join(e.io_reason for e in (self.det, self.rec, self.cls) if e is not None and e.io_reason)
+
+    def close(self):
+        """Release the engines' device and mapped host buffers."""
+        for e in (self.det, self.rec, self.cls):
+            if e is not None:
+                try:
+                    e.close()
+                except Exception:
+                    pass
+
     # -- detection ---------------------------------------------------------
     def detect(self, img):
         """Text line boxes in a DevImage (BGR), coordinates in its pixels."""

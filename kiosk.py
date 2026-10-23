@@ -22,6 +22,7 @@ import pathlib
 import socket
 import subprocess
 import sys
+import threading
 
 import gi
 
@@ -179,6 +180,9 @@ class Kiosk(Gtk.Window):
             return
 
         action = msg.get("action")
+        if action in ("network-status", "network-scan"):
+            self._queue_network_request(action)
+            return
         if action == "idle":
             self._go_idle()
             return
@@ -203,6 +207,189 @@ class Kiosk(Gtk.Window):
         """Tell the page an action didn't take, so it stops saying 'shutting down'."""
         payload = json.dumps({"action": action, "ok": ok, "detail": detail})
         self._js(f"window.onHostResult && window.onHostResult({payload});")
+
+    @staticmethod
+    def _split_nmcli_line(line):
+        """Split nmcli terse output, respecting escaped colons/backslashes."""
+        fields, current = [], []
+        escaped = False
+        for char in line.rstrip("\n"):
+            if escaped:
+                current.append(char)
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == ":":
+                fields.append("".join(current))
+                current = []
+            else:
+                current.append(char)
+        if escaped:
+            current.append("\\")
+        fields.append("".join(current))
+        return fields
+
+    @staticmethod
+    def _nmcli_output(args, timeout=8):
+        result = subprocess.run(
+            ["/usr/bin/nmcli"] + list(args),
+            capture_output=True, text=True, timeout=timeout
+        )
+        if result.returncode:
+            detail = (result.stderr or result.stdout or "nmcli failed").strip()
+            raise RuntimeError(detail)
+        return result.stdout
+
+    def _network_device_rows(self):
+        output = self._nmcli_output([
+            "-t", "--escape", "yes", "-f", "DEVICE,TYPE,STATE,CONNECTION",
+            "device", "status"
+        ])
+        return [self._split_nmcli_line(line) for line in output.splitlines() if line]
+
+    def _network_status_data(self):
+        rows = self._network_device_rows()
+        devices = []
+        for row in rows:
+            row = (row + ["", "", "", ""])[:4]
+            device, kind, state, connection = row
+            if kind in ("wifi", "802-3-ethernet") and device:
+                ip = ""
+                ip_result = subprocess.run(
+                    ["/usr/sbin/ip", "-o", "-4", "addr", "show",
+                     "dev", device, "scope", "global"],
+                    capture_output=True, text=True, timeout=3
+                )
+                if ip_result.returncode == 0:
+                    for token in ip_result.stdout.split():
+                        if "/" in token and token.count(".") == 3:
+                            ip = token.split("/", 1)[0]
+                            break
+                devices.append({
+                    "interface": device,
+                    "type": kind,
+                    "state": state,
+                    "connection": connection,
+                    "ip": ip,
+                })
+
+        active = next(
+            (d for d in devices if d["type"] == "wifi"
+             and d["state"].startswith("connected")), None
+        )
+        if active is None:
+            active = next(
+                (d for d in devices if d["type"] == "802-3-ethernet"
+                 and d["state"].startswith("connected")), None
+            )
+
+        ssid = ""
+        if active and active["type"] == "wifi" and active["connection"]:
+            result = subprocess.run(
+                ["/usr/bin/nmcli", "-g", "802-11-wireless.ssid",
+                 "connection", "show", "id", active["connection"]],
+                capture_output=True, text=True, timeout=4
+            )
+            if result.returncode == 0:
+                ssid = result.stdout.strip()
+
+        saved_output = self._nmcli_output([
+            "-t", "--escape", "yes", "-f", "NAME,TYPE,DEVICE",
+            "connection", "show"
+        ])
+        saved = []
+        for line in saved_output.splitlines():
+            if not line:
+                continue
+            row = (self._split_nmcli_line(line) + ["", "", ""])[:3]
+            name, kind, device = row
+            if kind == "802-11-wireless":
+                saved.append({
+                    "name": name,
+                    "active": bool(device),
+                })
+
+        ip = active["ip"] if active else ""
+        return {
+            "hostname": socket.gethostname(),
+            "connected": bool(active and ip),
+            "ssid": ssid or (active["connection"] if active else ""),
+            "interface": active["interface"] if active else "",
+            "ip": ip,
+            "dashboard_url": ("http://" + ip + ":8080/") if ip else "",
+            "devices": devices,
+            "saved": saved,
+        }
+
+    def _network_scan_data(self):
+        wifi = next(
+            (row[0] for row in self._network_device_rows()
+             if len(row) > 1 and row[1] == "wifi" and row[0]
+             and not row[0].startswith("p2p-")), None
+        )
+        if not wifi:
+            raise RuntimeError("No Wi-Fi interface found.")
+
+        # Scanning is read-only with respect to saved profiles and connections.
+        # Even if a fresh scan fails, try to return the cached scan results.
+        warning = ""
+        try:
+            rescan = subprocess.run(
+                ["/usr/bin/nmcli", "device", "wifi", "rescan", "ifname", wifi],
+                capture_output=True, text=True, timeout=8
+            )
+            if rescan.returncode:
+                warning = (rescan.stderr or rescan.stdout or "").strip()
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            warning = str(exc)
+
+        output = self._nmcli_output([
+            "-t", "--escape", "yes", "-f", "IN-USE,SSID,SIGNAL,SECURITY",
+            "device", "wifi", "list", "ifname", wifi
+        ], timeout=10)
+
+        by_ssid = {}
+        for line in output.splitlines():
+            if not line:
+                continue
+            row = (self._split_nmcli_line(line) + ["", "", "", ""])[:4]
+            in_use, ssid, signal, security = row
+            if not ssid:
+                continue
+            try:
+                strength = max(0, min(100, int(signal)))
+            except ValueError:
+                strength = 0
+            item = {
+                "ssid": ssid,
+                "signal": strength,
+                "security": security or "Open",
+                "in_use": in_use == "*",
+            }
+            if ssid not in by_ssid or strength > by_ssid[ssid]["signal"]:
+                by_ssid[ssid] = item
+            elif item["in_use"]:
+                by_ssid[ssid]["in_use"] = True
+
+        networks = sorted(
+            by_ssid.values(), key=lambda item: (-item["signal"], item["ssid"].lower())
+        )
+        return {"networks": networks, "interface": wifi, "warning": warning}
+
+    def _queue_network_request(self, action):
+        """Do potentially slow NetworkManager queries off the GTK UI thread."""
+        def worker():
+            try:
+                data = (self._network_status_data() if action == "network-status"
+                        else self._network_scan_data())
+                response = {"action": action, "ok": True, **data}
+            except Exception as exc:
+                response = {"action": action, "ok": False, "error": str(exc)}
+            script = ("window.onNetworkHostResult && window.onNetworkHostResult("
+                      + json.dumps(response, ensure_ascii=True) + ");")
+            GLib.idle_add(self._js, script)
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _go_idle(self):
         """

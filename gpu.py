@@ -17,6 +17,7 @@ boards and never committed.
 """
 
 import ctypes
+import os
 import pathlib
 import time
 
@@ -27,6 +28,11 @@ MODELS = HERE / "models"
 
 H2D = 1                    # cudaMemcpyKind
 D2H = 2
+HOST_ALLOC_MAPPED = 2      # cudaHostAllocMapped
+
+# PROINSPECT_TRT_ZEROCOPY=0 forces the device-buffer + memcpy path for the
+# engine outputs (the one in use before mapped memory; kept as the fallback).
+ZEROCOPY = os.environ.get("PROINSPECT_TRT_ZEROCOPY", "1") != "0"
 
 
 class CudaError(RuntimeError):
@@ -50,6 +56,12 @@ class _Cuda:
         self.lib.cudaGetErrorString.argtypes = [ctypes.c_int]
         self.lib.cudaGetErrorString.restype = ctypes.c_char_p
         self.lib.cudaGetDeviceCount.argtypes = [ctypes.POINTER(ctypes.c_int)]
+        # Mapped pinned host memory: on Jetson the CPU and GPU share one DRAM,
+        # so a buffer the GPU writes through its mapped pointer is readable by
+        # the CPU the moment the stream is synchronised - no device->host copy.
+        self.lib.cudaHostAlloc.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_size_t, ctypes.c_uint]
+        self.lib.cudaHostGetDevicePointer.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p, ctypes.c_uint]
+        self.lib.cudaFreeHost.argtypes = [ctypes.c_void_p]
 
     def check(self, rc, what):
         if rc != 0:
@@ -70,6 +82,21 @@ class _Cuda:
     def free(self, p):
         if p:
             self.lib.cudaFree(p)
+
+    def host_alloc(self, nbytes):
+        """(host pointer, device pointer) of a mapped pinned buffer."""
+        hp, dp = ctypes.c_void_p(), ctypes.c_void_p()
+        self.check(self.lib.cudaHostAlloc(ctypes.byref(hp), ctypes.c_size_t(max(nbytes, 1)), HOST_ALLOC_MAPPED),
+                   "cudaHostAlloc")
+        rc = self.lib.cudaHostGetDevicePointer(ctypes.byref(dp), hp, 0)
+        if rc != 0:
+            self.lib.cudaFreeHost(hp)
+            self.check(rc, "cudaHostGetDevicePointer")
+        return hp, dp
+
+    def host_free(self, hp):
+        if hp:
+            self.lib.cudaFreeHost(hp)
 
     def stream(self):
         s = ctypes.c_void_p()
@@ -130,7 +157,11 @@ class TRTEngine:
         self.ctx = self.engine.create_execution_context()
         self.c = cuda()
         self.stream = self.c.stream()
-        self.inputs, self.outputs, self.devmem = [], [], {}
+        self.inputs, self.outputs, self.devmem, self.hostmem = [], [], {}, {}
+        # How the outputs reach the CPU: "zero-copy" (the engine writes mapped
+        # pinned memory the CPU reads directly) or "copy" (device buffer, then
+        # cudaMemcpy). Reported through /status so a fallback is never silent.
+        self.io_mode, self.io_reason = "copy", ""
 
         # Pin every input to its profile maximum so the outputs report their
         # maximum shapes too; that sizes all the buffers once.
@@ -139,20 +170,59 @@ class TRTEngine:
             if self.engine.get_tensor_mode(name) == trt.TensorIOMode.INPUT:
                 mn, opt, mx = self.engine.get_tensor_profile_shape(name, 0)
                 self.ctx.set_input_shape(name, tuple(mx))
+        want_zc = ZEROCOPY
         for i in range(self.engine.num_io_tensors):
             name = self.engine.get_tensor_name(i)
             dtype = trt.nptype(self.engine.get_tensor_dtype(name))
             shape = tuple(int(d) for d in self.ctx.get_tensor_shape(name))
-            host = np.empty(shape, dtype=dtype)
-            dev = self.c.malloc(host.nbytes)
-            self.devmem[name] = dev
+            is_input = self.engine.get_tensor_mode(name) == trt.TensorIOMode.INPUT
+            host, dev = None, None
+            if not is_input and want_zc:
+                # Inputs stay in device memory (NPP writes them, the GPU reads
+                # them cached); outputs are written once by the engine and read
+                # once by the CPU, the case mapped memory is made for.
+                try:
+                    hp, dp = self.c.host_alloc(int(np.prod(shape)) * np.dtype(dtype).itemsize)
+                    self.hostmem[name] = hp
+                    dev = dp
+                    host = np.frombuffer((ctypes.c_uint8 * (int(np.prod(shape)) * np.dtype(dtype).itemsize))
+                                         .from_address(hp.value), dtype=dtype).reshape(shape)
+                except CudaError as exc:
+                    want_zc = False
+                    self.io_reason = "mapped host memory unavailable: %s" % exc
+                    self._free_host()
+            if host is None:
+                host = np.empty(shape, dtype=dtype)
+                dev = self.c.malloc(host.nbytes)
+                self.devmem[name] = dev
             self.ctx.set_tensor_address(name, int(dev.value))
-            rec = {"name": name, "max_shape": shape, "dtype": dtype, "host": host}
-            if self.engine.get_tensor_mode(name) == trt.TensorIOMode.INPUT:
+            rec = {"name": name, "max_shape": shape, "dtype": dtype, "host": host,
+                   "zero_copy": name in self.hostmem}
+            if is_input:
                 rec["min_shape"] = tuple(int(d) for d in self.engine.get_tensor_profile_shape(name, 0)[0])
                 self.inputs.append(rec)
             else:
                 self.outputs.append(rec)
+        if want_zc and self.outputs:
+            self.io_mode = "zero-copy"
+        elif self.hostmem:
+            # an output after the first lost mapped memory: put every output on
+            # the copy path so they all behave the same
+            self._free_host()
+            for rec in self.outputs:
+                if rec["zero_copy"]:
+                    rec["host"] = np.empty(rec["max_shape"], dtype=rec["dtype"])
+                    dev = self.c.malloc(rec["host"].nbytes)
+                    self.devmem[rec["name"]] = dev
+                    self.ctx.set_tensor_address(rec["name"], int(dev.value))
+                    rec["zero_copy"] = False
+        if self.io_mode != "zero-copy" and not self.io_reason:
+            self.io_reason = "disabled by PROINSPECT_TRT_ZEROCOPY=0" if not ZEROCOPY else "no outputs"
+
+    def _free_host(self):
+        for hp in self.hostmem.values():
+            self.c.host_free(hp)
+        self.hostmem.clear()
 
     def input_ptr(self, i=0):
         """Device address of input `i`'s buffer (sized for the profile maximum)."""
@@ -196,8 +266,11 @@ class TRTEngine:
             shape = tuple(int(d) for d in self.ctx.get_tensor_shape(rec["name"]))
             n = int(np.prod(shape))
             flat = rec["host"].reshape(-1)
-            self.c.from_device(flat, self.devmem[rec["name"]], n * flat.itemsize, self.stream)
+            if not rec["zero_copy"]:
+                self.c.from_device(flat, self.devmem[rec["name"]], n * flat.itemsize, self.stream)
             outs.append((flat, n, shape))
+        # the engine's writes (and any pending memcpy) are complete after this;
+        # a zero-copy output is then simply read where the GPU left it
         self.c.sync(self.stream)
         results = [flat[:n].reshape(shape).copy() for flat, n, shape in outs]
         return results[0] if len(results) == 1 else results
@@ -220,9 +293,16 @@ class TRTEngine:
                 "p95_ms": round(ts[int(len(ts) * 0.95)], 2)}
 
     def close(self):
+        """Release device and mapped host buffers. Safe to call more than once."""
         for p in self.devmem.values():
             self.c.free(p)
         self.devmem.clear()
+        self._free_host()
+        for rec in self.outputs:
+            if rec.get("zero_copy"):
+                rec["host"] = np.empty(0, dtype=rec["dtype"])   # drop the view on freed memory
+                rec["zero_copy"] = False
+        self.ctx = None
 
     def __del__(self):
         try:
@@ -236,7 +316,7 @@ if __name__ == "__main__":
     print("CUDA devices:", cuda().device_count())
     for path in sys.argv[1:] or sorted(MODELS.glob("*.engine")):
         e = TRTEngine(path)
-        print(pathlib.Path(path).name)
+        print(pathlib.Path(path).name, "outputs:", e.io_mode, e.io_reason)
         for r in e.inputs:
             print("  in  %-24s min %s max %s %s" % (r["name"], r["min_shape"], r["max_shape"], np.dtype(r["dtype"])))
         for r in e.outputs:

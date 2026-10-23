@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Network | ProInspect</title>
+  <link rel="stylesheet" href="/fonts.css">
+  <link rel="stylesheet" href="/app.css">
+  <style>
+    .network-page{max-width:850px;margin:auto;padding:28px 22px;min-height:100vh}
+    .network-head{display:flex;justify-content:space-between;align-items:center;gap:16px;margin-bottom:24px}
+    .network-head h1{font-size:27px;margin:8px 0 4px}
+    .network-head p{font-size:13px;color:var(--ink-dim);margin:0}
+    .network-card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:22px}
+    .network-card h2{font-size:17px;margin:0 0 18px}
+    .network-state{display:flex;align-items:center;gap:12px;margin-bottom:20px}
+    .network-dot{width:12px;height:12px;border-radius:50%;background:#16a34a;flex:none}
+    .network-dot.offline{background:#dc2626}
+    .network-state strong{display:block;font-size:20px;overflow-wrap:anywhere}
+    .network-state span{font-size:12px;color:var(--ink-dim)}
+    .network-details{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+    .network-detail{padding:14px;background:var(--line-soft);border-radius:10px;min-width:0}
+    .network-detail span{display:block;font-size:11px;color:var(--ink-dim);margin-bottom:7px}
+    .network-detail strong{display:block;font-size:14px;overflow-wrap:anywhere}
+    .network-buttons{display:flex;justify-content:flex-end;gap:10px;margin-top:20px}
+    .network-button{display:inline-block;border:1px solid var(--line);border-radius:9px;padding:11px 16px;background:var(--card);color:var(--ink);font:inherit;font-size:13px;font-weight:600;text-decoration:none;cursor:pointer}
+    .network-button.primary{background:var(--brand);color:white;border-color:var(--brand)}
+    .network-button:disabled{opacity:.5;cursor:wait}
+    .network-message{font-size:12px;color:var(--ink-dim);margin-top:14px;min-height:18px}
+    @media(max-width:600px){.network-page{padding:14px}.network-card{padding:16px}.network-details{grid-template-columns:1fr}}
+  </style>
+</head>
+<body>
+  <main class="network-page">
+    <header class="network-head">
+      <div>
+        <span class="badge">PROINSPECT · SYSTEM</span>
+        <h1>Network</h1>
+        <p>Current active connection only.</p>
+      </div>
+      <a class="network-button" href="/">Back</a>
+    </header>
+
+    <section class="network-card">
+      <h2>Currently connected</h2>
+      <div class="network-state">
+        <span class="network-dot" id="networkDot"></span>
+        <div>
+          <strong id="connectionName">Checking connection…</strong>
+          <span id="connectionState">Reading local network status</span>
+        </div>
+      </div>
+
+      <div class="network-details">
+        <div class="network-detail">
+          <span>Connection type</span>
+          <strong id="connectionType">—</strong>
+        </div>
+        <div class="network-detail">
+          <span>Network interface</span>
+          <strong id="connectionInterface">—</strong>
+        </div>
+        <div class="network-detail">
+          <span>IP address</span>
+          <strong id="connectionIP">—</strong>
+        </div>
+        <div class="network-detail">
+          <span>Jetson hostname</span>
+          <strong id="connectionHost">—</strong>
+        </div>
+      </div>
+
+      <p class="network-message" id="networkMessage" aria-live="polite">
+        Checking the current connection…
+      </p>
+      <div class="network-buttons">
+        <button class="network-button primary" id="refreshNetwork">Refresh status</button>
+      </div>
+    </section>
+  </main>
+
+  <script>
+  (function () {
+    'use strict';
+
+    var message = document.getElementById('networkMessage');
+    var refresh = document.getElementById('refreshNetwork');
+    var bridge = window.webkit && window.webkit.messageHandlers &&
+                 window.webkit.messageHandlers.proinspect;
+
+    function requestStatus() {
+      if (!bridge) {
+        message.textContent = 'Kiosk bridge unavailable. Open this page from the ProInspect touchscreen.';
+        return;
+      }
+      refresh.disabled = true;
+      message.textContent = 'Refreshing current connection…';
+      bridge.postMessage(JSON.stringify({action: 'network-status'}));
+    }
+
+    window.onNetworkHostResult = function (result) {
+      if (!result || result.action !== 'network-status') return;
+
+      refresh.disabled = false;
+      if (!result.ok) {
+        document.getElementById('connectionName').textContent = 'Status unavailable';
+        document.getElementById('connectionState').textContent = 'Could not read NetworkManager status';
+        document.getElementById('networkDot').classList.add('offline');
+        message.textContent = result.error || 'Network status request failed.';
+        return;
+      }
+
+      var connected = !!result.connected;
+      document.getElementById('networkDot').classList.toggle('offline', !connected);
+      document.getElementById('connectionName').textContent =
+        connected ? (result.ssid || 'Connected network') : 'No active connection';
+      document.getElementById('connectionState').textContent =
+        connected ? 'Connected' : 'Disconnected';
+      document.getElementById('connectionType').textContent =
+        result.interface && result.interface.indexOf('wl') === 0 ? 'Wi-Fi' :
+        (result.interface ? 'Ethernet / wired' : '—');
+      document.getElementById('connectionInterface').textContent = result.interface || '—';
+      document.getElementById('connectionIP').textContent = result.ip || 'No IPv4 address';
+      document.getElementById('connectionHost').textContent = result.hostname || '—';
+      message.textContent = 'Status updated. No network settings have been changed.';
+    };
+
+    refresh.addEventListener('click', requestStatus);
+    requestStatus();
+  })();
+  </script>
+</body>
+</html>

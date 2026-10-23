@@ -125,7 +125,25 @@ straight into the TensorRT engines' device buffers. Only the detector's
 probability map and the recogniser's character probabilities come back for
 the contour search and CTC decode; thumbnails and the piece counter pull just
 the pack's own pixels. `/status` reports `frame_path` (`decoder->gpu`,
-`jpeg->gpu` or `cpu`) for the last read. Reading runs PP-OCRv4 (detector,
+`jpeg->gpu` or `cpu`) for the last read. The engines' outputs are written
+into mapped pinned host memory (`gpu_io: zero-copy`), so nothing is copied
+back after an inference; if that memory is unavailable the engines fall back
+to device buffers and a memcpy (`gpu_io: copy`, the reason in the journal;
+`PROINSPECT_TRT_ZEROCOPY=0` forces it). No fallback is silent: `ocr_fallback`
+carries the last reason a GPU step was done on the CPU, `camera.fallback` why
+capture is on the CPU path, both `""` when nothing fell back.
+
+**Reads keep up with the belt, not the other way round.** A pack gets up to
+`GPU_ATTEMPTS` looks, but a further look is only queued while the reader has
+nothing waiting, so each look reads a fresh frame and the next pack's first
+look never sits behind a backlog. The first look at a pack is never dropped;
+extra looks at an earlier pack are dropped the moment a newer pack arrives,
+and counted in `ocr_dropped`. A look at an earlier pack that lands after a
+newer one has been shown never takes the panel back. `ocr_pending` is the
+queue depth, `ocr_busy` whether a look is being read. `python3
+tests_pipeline.py` checks the zero-copy path against the copy path, the
+GPU-to-CPU fallbacks, the queue rules, the empty belt, bad frames, the sensor
+trigger and cleanup. Reading runs PP-OCRv4 (detector,
 recogniser; the orientation classifier's export is unusable, so each line is
 read both ways up) through TensorRT - `gpu.py` is the engine wrapper (ctypes
 against libcudart, no pip needed), `ppocr.py` the pipeline. Engines are built
