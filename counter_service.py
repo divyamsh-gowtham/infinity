@@ -96,10 +96,10 @@ TRANSCODE = CAM_W > TRANSCODE_ABOVE
 SERVE_W, SERVE_H = (CAM_W // 4, CAM_H // 4) if TRANSCODE else (CAM_W, CAM_H)
 STREAM_QUALITY = 72
 
-# Every frame is analysed; the panel is only sent this many. WebKit decodes
-# and paints each served frame on the CPU (no GPU compositing on this board),
-# so the stream rate IS the panel's cost: 8 fps reads as live and halves it.
-STREAM_FPS = 8 if TRANSCODE else 12
+# Every frame is analysed; the panel is only sent this many. WebKit 2.48 here
+# composites on the GPU (measured 2026-10-23), so a 648x486 frame costs it a
+# few ms; 8 fps looked choppy, 15 (every 2nd camera frame) reads as live.
+STREAM_FPS = 15 if TRANSCODE else 12
 # Capture path: "gst" runs the UVC MJPEG stream through the NVJPG decoder and
 # the VIC scaler in hardware and hands the service a ready grey work image and
 # a ready panel JPEG - the CPU never touches a pixel. "v4l2ctl" is the plain
@@ -2074,7 +2074,16 @@ class Service:
             self.want_camera = want
             self._camera_warned = ""
         cam = self.camera()
-        if cam is not None and not self._camera_matches(cam.info, want):
+        if (cam is not None and not self._camera_matches(cam.info, want)
+                and not any(self._camera_matches(c, want) for c in list_cameras(pinned=False))):
+            # The wanted camera is not attached: the supervisor would only
+            # reopen this same one (a few seconds with no picture, and the
+            # product's controls never applied). Keep it running instead.
+            if self._camera_warned != want:
+                self._camera_warned = want
+                print("[counter] %s wants camera %r - not attached, staying on %s (%s)"
+                      % (product, want, cam.name, cam.node), flush=True)
+        elif cam is not None and not self._camera_matches(cam.info, want):
             print("[counter] %s wants camera %r - switching from %s (%s)"
                   % (product, want or "default", cam.name, cam.node), flush=True)
             self._stop_camera(cam)
