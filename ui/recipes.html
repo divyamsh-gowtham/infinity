@@ -221,8 +221,9 @@
   });
   document.getElementById('btnLoad').addEventListener('click', function(){
     if (!selRcp) return;
+    // start=1: this press, and only this press, asks the conveyor to start.
     location.href = 'run.html?product=' + encodeURIComponent(prod.id) +
-                    '&recipe=' + encodeURIComponent(selRcp.id);
+                    '&recipe=' + encodeURIComponent(selRcp.id) + '&start=1';
   });
   fetch('data/products.json')
     .then(function(r){ return r.json(); })

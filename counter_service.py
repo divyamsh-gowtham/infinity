@@ -11,7 +11,11 @@ proximity trigger can authorize each inspection without changing the dashboard.
     /stream.mjpg                   live MJPEG - UVC frames passed through untouched
     /snapshot.jpg                  single frame
     /run/start?product=&recipe=    begin a run, counting from zero (idempotent
-                                   for the same job, so a page reload keeps the count)
+                                   for the same job, so a page reload keeps the count);
+                                   &conveyor=1 also asks the conveyor to start
+                                   (/run/start, /run/stop, /motor/clear_fault: this machine
+                                   only, Host 127.0.0.1/localhost, header X-ProInspect-Panel: 1;
+                                   start/stop answer with the drive's reply under "motor")
     /run/stop                      end the run; the count stays readable
     /run/reset                     zero the count of the current run
     /gate/set?x=&y=&w=&h=          where to watch, normalised 0..1 (tap-to-place)
@@ -28,6 +32,7 @@ Only the one frame chosen per pack is decoded at full size, for the reader.
 import atexit
 import collections
 import json
+import math
 import os
 import pathlib
 import queue
@@ -45,12 +50,25 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import ocr
 import count as piece_count
+try:
+    import motor_control
+except Exception as _motor_exc:    # the counter must come up without it
+    motor_control = None
+    print("[counter] motor control unavailable: %s" % _motor_exc, flush=True)
 
 try:
     import Jetson.GPIO as GPIO
 except Exception as _gpio_exc:
     GPIO = None
     print("[counter] Jetson.GPIO unavailable: proximity input disabled: %s" % _gpio_exc, flush=True)
+
+try:                                           # USB3 Vision (Hikrobot) cameras
+    import gi
+    gi.require_version("Aravis", "0.8")
+    from gi.repository import Aravis
+except Exception as _aravis_exc:
+    Aravis = None
+    print("[counter] Aravis unavailable: industrial USB3 cameras disabled: %s" % _aravis_exc, flush=True)
 
 try:
     import ppocr
@@ -75,6 +93,7 @@ THRESH_FILE = CONFIG / "counter.json"
 CATALOGUE = HERE / "ui" / "data" / "products.json"
 CAMERA_FILE = CONFIG / "camera.json"
 CODEWIN_FILE = CONFIG / "code_window.json"   # per product: where the code sits on the pack
+MOTOR_FILE = CONFIG / "motor.json"           # conveyor drive settings, see motor_control.py
 DEBUG_DIR = HERE / "debug" / "packs"
 DEBUG_PACKS = 6                    # ring of recent pack frames kept on disk
 DEBUG_ON = os.environ.get("PROINSPECT_DEBUG", "1") != "0"
@@ -143,7 +162,20 @@ FOCUS_DEFAULT = 140
 CONTROL_ALLOWLIST = ("focus_absolute", "focus_automatic_continuous", "auto_exposure",
                      "exposure_time_absolute", "exposure_dynamic_framerate", "brightness",
                      "contrast", "gamma", "sharpness", "backlight_compensation",
-                     "power_line_frequency", "white_balance_automatic")
+                     "power_line_frequency", "white_balance_automatic",
+                     "gain_db", "light_adapt", "ae_target", "ae_gain_max_db")   # industrial cameras only
+GENICAM_ONLY = ("gain_db", "light_adapt", "ae_target", "ae_gain_max_db")   # not V4L2: never sent to a UVC camera
+
+# Room-light adaptation (industrial camera). The belt, with nothing on it, is
+# held at ae_target grey levels. The exposure the operator chose is the longest
+# allowed (it sets the motion blur), so the camera first changes gain, goes to
+# a shorter exposure when the room gets brighter than gain 0 can absorb, and
+# stops at ae_gain_max_db when the room gets too dark.
+AE_TARGET = 70.0
+AE_GAIN_MAX_DB = 18.0
+AE_FRAMES = 20                     # belt-only frames averaged per decision (~0.33 s at 60 fps)
+AE_DEADBAND = 0.08                 # leave the camera alone within 8% of target
+AE_SETTLE_FRAMES = 8               # frames to wait after a change before measuring again
 WATCHDOG_SECONDS = 6.0             # no frame for this long -> capture child killed
 STALE_SECONDS = 3.0                # no frame for this long -> reported offline
 RESCAN_SECONDS = 2.0
@@ -234,6 +266,10 @@ TRANSIT_MAX_SECONDS = 10.0         # a pack parked this long is read with what w
 # are read and the best result kept: motion blur on one frame is not the end
 # of the pack. Tesseract gets two attempts at most.
 GPU_ATTEMPTS = 6
+# Orientations the GPU reader tries on a code window / the whole pack. Each line
+# is already read both ways up (no 180-degree classifier engine), so 270 is the
+# 90 pass turned over; PROINSPECT_READ_ROTATIONS=0,90 drops it (see bench/).
+READ_ROTATIONS = tuple(int(x) for x in os.environ.get("PROINSPECT_READ_ROTATIONS", "0,90,270").split(",") if x.strip())
 GPU_ATTEMPT_GAP = 0.2              # seconds between reads of the same pack
 # A further look at a pack is only queued while the reader has nothing
 # waiting: a look that would sit behind other looks reads a stale frame late,
@@ -283,12 +319,32 @@ def list_cameras(pinned=True):
         except Exception:
             card = name or node
         found.append({"node": node, "id": name, "name": card})
+    found = list_aravis_cameras() + found      # the industrial camera is the default
     want = os.environ.get("PROINSPECT_CAMERA", "").strip().lower()
     if want and pinned:
         hit = [c for c in found if want in (c["id"] + " " + c["name"]).lower()]
         if hit:
             return hit
     return found
+
+
+def list_aravis_cameras():
+    """USB3 Vision / GigE Vision industrial cameras (Hikrobot etc.) seen by Aravis."""
+    if Aravis is None or os.environ.get("PROINSPECT_ARAVIS", "1") == "0":
+        return []
+    try:
+        Aravis.update_device_list()
+        found = []
+        for i in range(Aravis.get_n_devices()):
+            dev_id = Aravis.get_device_id(i)
+            model = Aravis.get_device_model(i) or dev_id
+            vendor = Aravis.get_device_vendor(i) or ""
+            found.append({"node": "aravis:" + dev_id, "id": dev_id, "backend": "aravis",
+                          "name": ("%s %s" % (vendor, model)).strip()})
+        return found
+    except Exception as exc:
+        print("[counter] aravis scan failed: %s" % exc, flush=True)
+        return []
 
 
 def _placeholder(title, msg):
@@ -338,6 +394,8 @@ class ProductCounter:
         self.gate = dict(gate)
         self.enter, self.leave = enter, leave
         self.settle, self.clear, self.adapt = settle, clear, adapt
+        self.learn_frames = LEARN_FRAMES
+        self._base = (settle, clear, adapt)
         self.lock = threading.Lock()
         self.ref = None
         self.learn_buf = None
@@ -366,6 +424,20 @@ class ProductCounter:
             self.gate = dict(gate)
             self.above = self.below = 0
 
+    def scale_frame_rate(self, ratio):
+        """
+        The settle/clear/adapt/learn counts are frames, tuned at ~30 fps. At a
+        different frame rate keep the same durations: ratio = fps / 30.
+        """
+        ratio = max(1.0, float(ratio))
+        settle, clear, adapt = self._base
+        with self.lock:
+            self.settle = max(settle, int(round(settle * ratio)))
+            self.clear = max(clear, int(round(clear * ratio)))
+            self.adapt = adapt / ratio
+            self.learn_frames = max(LEARN_FRAMES, int(round(LEARN_FRAMES * ratio)))
+            self.above = self.below = 0
+
     # -- learning ----------------------------------------------------------
     def start_learning(self):
         with self.lock:
@@ -375,7 +447,7 @@ class ProductCounter:
         return self.learn_buf is not None
 
     def learn_progress(self):
-        return (len(self.learn_buf) / LEARN_FRAMES) if self.learn_buf is not None else 1.0
+        return (len(self.learn_buf) / self.learn_frames) if self.learn_buf is not None else 1.0
 
     def load_reference(self, path):
         img = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
@@ -413,7 +485,7 @@ class ProductCounter:
             self.last_work_shape = work.shape
             if self.learn_buf is not None:
                 self.learn_buf.append(work)
-                if len(self.learn_buf) >= LEARN_FRAMES:
+                if len(self.learn_buf) >= self.learn_frames:
                     self.ref = np.median(np.stack(self.learn_buf), axis=0).astype(np.float32)
                     self.learn_buf = None
                     self.above = self.below = 0
@@ -507,6 +579,30 @@ class ProductCounter:
 
 
 # ----------------------------------------------------------------------- run
+class _MotorUnavailable:
+    """Stands in for the drive controller when motor_control cannot be used."""
+
+    def __init__(self, why):
+        self.why = why
+
+    def _no(self):
+        return {"accepted": False, "reason": "motor control unavailable: " + self.why, "state": "UNAVAILABLE"}
+
+    request_start = request_stop = _no
+
+    def clear_fault(self):
+        return {"ok": False, "state": "UNAVAILABLE", "cleared": False}
+
+    def status(self):
+        return {"mode": "unavailable", "hardware_enabled": False, "simulated": False, "available": False,
+                "state": "UNAVAILABLE", "label": "Motor control unavailable", "connected": False,
+                "stale": False, "fault": self.why, "last_error": "", "errors": 0, "last_ok_at": None,
+                "request": {"kind": "none"}, "drive": None, "config_problems": [], "port": None}
+
+    def close(self):
+        pass
+
+
 class RunState:
     """The job being counted, persisted so a service restart keeps the tally."""
 
@@ -660,7 +756,9 @@ class Camera(threading.Thread):
             self.controls.update(controls)
         if not self.controls:
             return True
-        arg = ",".join("%s=%s" % (k, v) for k, v in self.controls.items())
+        arg = ",".join("%s=%s" % (k, v) for k, v in self.controls.items() if k not in GENICAM_ONLY)
+        if not arg:
+            return True
         try:
             p = subprocess.run(["v4l2-ctl", "-d", self.node, "--set-ctrl=" + arg],
                                capture_output=True, text=True, timeout=6)
@@ -770,6 +868,358 @@ class Camera(threading.Thread):
             time.sleep(1.5)
 
 
+# ---------------------------------------------------------- aravis camera
+ARAVIS_FPS = float(os.environ.get("PROINSPECT_ARAVIS_FPS", "60"))
+RAW_QUALITY = 92                   # the reader gets this JPEG: keep the print crisp
+# GenICam "BayerRG" (first pixel red) is OpenCV's BG code; the env flips it if
+# a coloured object comes out with red and blue swapped.
+_BAYER_SWAP = os.environ.get("PROINSPECT_BAYER_SWAP", "0") == "1"
+_BAYER_CODES = {"BayerRG8": cv2.COLOR_BayerBG2BGR, "BayerBG8": cv2.COLOR_BayerRG2BGR,
+                "BayerGR8": cv2.COLOR_BayerGB2BGR, "BayerGB8": cv2.COLOR_BayerGR2BGR}
+_BAYER_FLIP = {cv2.COLOR_BayerBG2BGR: cv2.COLOR_BayerRG2BGR, cv2.COLOR_BayerRG2BGR: cv2.COLOR_BayerBG2BGR,
+               cv2.COLOR_BayerGB2BGR: cv2.COLOR_BayerGR2BGR, cv2.COLOR_BayerGR2BGR: cv2.COLOR_BayerGB2BGR}
+
+
+def _debayer(arr, fmt):
+    """A GenICam 8-bit frame as BGR, or None for a pixel format we do not handle."""
+    if fmt in _BAYER_CODES:
+        code = _BAYER_CODES[fmt]
+        return cv2.cvtColor(arr, _BAYER_FLIP[code] if _BAYER_SWAP else code)
+    if fmt == "Mono8":
+        return cv2.cvtColor(arr, cv2.COLOR_GRAY2BGR)
+    return None
+
+
+DEFLICKER = os.environ.get("PROINSPECT_DEFLICKER", "1") != "0"
+
+
+class Deflicker:
+    """
+    Cancels mains-light flicker in a fast camera stream.
+
+    A 50 Hz supply makes the belt light pulse at 100 Hz. Frames at 60 fps (or
+    30) catch it 2/3 of a cycle (1/3) further along each time, so brightness
+    repeats every 3 frames: any 3 consecutive frames sample the pulse at evenly
+    spaced phases and their average is steady. A frame's flicker gain is
+    therefore its own brightness over the average of the last three; dividing
+    it out leaves the scene. Real changes (a pack entering) are slow against
+    three frames, so they pass almost untouched. Without flicker the gain is 1.
+    """
+
+    def __init__(self, window=3, max_gap=0.05, limit=(0.15, 3.0)):
+        self.window, self.max_gap, self.limit = window, max_gap, limit
+        self.hist = collections.deque(maxlen=window)
+        self.last = 0.0                   # time of the newest frame
+        self.swing = 0.0                  # smoothed |gain - 1|, for status
+
+    def gain(self, level, now):
+        """level: the frame's mean brightness. Returns this frame's flicker gain."""
+        if self.hist and now - self.last > self.max_gap:
+            self.hist.clear()             # frames were dropped: the pattern is lost
+        self.last = now
+        self.hist.append(level)
+        if len(self.hist) < self.window or level <= 1.0:
+            return 1.0
+        g = level / (sum(self.hist) / len(self.hist))
+        g = max(self.limit[0], min(self.limit[1], g))
+        self.swing += 0.05 * (abs(g - 1.0) - self.swing)
+        return g
+
+
+class LazyJpeg:
+    """
+    One camera frame whose full-size JPEG is only made if somebody asks.
+
+    At 60 fps there is no time to encode 5 MP per frame (~70 ms), and almost no
+    frame is ever read: the counter works on a small grey image, and only the
+    few frames kept for the reader are encoded - by the reader thread, on call.
+    """
+
+    def __init__(self, mosaic, fmt, scale=1.0):
+        self._mosaic, self._fmt, self.scale = mosaic, fmt, scale   # scale > 1: a dark phase of the light, boosted
+        self._jpg = None
+        self._lock = threading.Lock()
+
+    def __call__(self):
+        with self._lock:
+            if self._jpg is None:
+                bgr = _debayer(self._mosaic, self._fmt)
+                if abs(self.scale - 1.0) > 0.004:
+                    bgr = cv2.convertScaleAbs(bgr, alpha=self.scale)     # undo this frame's flicker
+                ok, enc = cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, RAW_QUALITY])
+                if not ok:
+                    raise ValueError("JPEG encode failed")
+                self._jpg = enc.tobytes()
+                self._mosaic = None            # the 5 MB mosaic is no longer needed
+            return self._jpg
+
+
+def work_from_mosaic(mosaic):
+    """
+    The counter's grey work image straight from the sensor mosaic: averaging
+    each WORK_REDUCE block of a Bayer frame averages R, G and B equally, so no
+    demosaic is needed (3 ms instead of ~25 ms).
+    """
+    return cv2.resize(mosaic, (WORK_W, WORK_H), interpolation=cv2.INTER_AREA)
+
+
+class AravisCamera(threading.Thread):
+    """
+    Capture from a USB3 Vision industrial camera through Aravis at its own
+    frame rate (ARAVIS_FPS, 60 on the MV-CS050). Per frame: one 5 MB copy out
+    of the stream buffer and the small grey image for the counter, handed to
+    on_work(work, LazyJpeg, now). The full-size JPEG is made only for frames the
+    reader asks for; a panel-sized JPEG is published about STREAM_FPS times a
+    second.
+    """
+
+    def __init__(self, info, on_work, controls=None):
+        super().__init__(daemon=True)
+        self.info = info
+        self.node = info["node"]
+        self.name = info["name"]
+        self.dev_id = info["id"]
+        self.on_work = on_work
+        self.controls = dict(controls or {})
+        self.cond = threading.Condition()
+        self.jpg = None
+        self._latest = None          # LazyJpeg of the newest frame
+        self.seq = 0
+        self.fps = 0.0
+        self.online = False
+        self.error = "starting"
+        self.stamp = 0.0
+        self.stop_flag = False
+        self.proc = None             # kept for the supervisor's interface
+        self.size = (0, 0)
+        self._cam = None
+        self._ctl_lock = threading.Lock()
+        self.deflicker = Deflicker() if DEFLICKER else None
+        self.ae_hold = False         # set by the service while a pack is in view: do not meter it
+        self._ae_acc, self._ae_skip = [], 0
+        self.ae = {"on": False, "level": 0.0, "target": 0.0, "exposure_us": 0.0, "gain_db": 0.0, "limit": ""}
+
+    @property
+    def raw(self):
+        """The newest full-size frame as a JPEG (encoded on demand)."""
+        lazy = self._latest
+        return lazy() if lazy is not None else None
+
+    def _publish(self, jpg, online, error="", fps=0.0):
+        with self.cond:
+            self.jpg = jpg
+            self.seq += 1
+            self.online = online
+            self.error = error
+            self.fps = fps
+            self.stamp = time.time()
+            self.cond.notify_all()
+
+    def status(self):
+        with self.cond:
+            age = (time.time() - self.stamp) if self.stamp else None
+            stale = self.online and age is not None and age > STALE_SECONDS
+            return {"name": self.name, "node": self.node, "id": self.info.get("id", ""),
+                    "online": self.online and not stale,
+                    "fps": 0.0 if stale else round(self.fps, 1),
+                    "error": ("stalled - no frame for %.0fs" % age) if stale else self.error,
+                    "path": "aravis", "frame": list(self.size),
+                    "flicker_pct": round(100.0 * self.deflicker.swing, 1) if self.deflicker else None,
+                    "light": dict(self.ae)}
+
+    def wait_frame(self, seq, timeout=1.0):
+        with self.cond:
+            while self.seq == seq or self.jpg is None:
+                if not self.cond.wait(timeout=timeout):
+                    return None
+            return self.jpg, self.seq
+
+    def apply_controls(self, controls=None):
+        """Map the V4L2-style control names the UI and products use onto GenICam."""
+        if controls:
+            self.controls.update(controls)
+        cam = self._cam
+        if cam is None:
+            return True                 # applied when the camera opens
+        ok = True
+        with self._ctl_lock:
+            try:
+                if "auto_exposure" in self.controls:
+                    # UVC: 1 = manual, 3 = automatic
+                    manual = int(self.controls["auto_exposure"]) == 1
+                    cam.set_exposure_time_auto(Aravis.Auto.OFF if manual else Aravis.Auto.CONTINUOUS)
+                if "exposure_time_absolute" in self.controls and \
+                        int(self.controls.get("auto_exposure", 1)) == 1:
+                    us = max(30.0, float(self.controls["exposure_time_absolute"]) * 100.0)  # 100 us units
+                    # a frame can never be exposed longer than its period
+                    cam.set_exposure_time(min(us, 0.95e6 / max(1.0, ARAVIS_FPS)))
+                if "gain_db" in self.controls:
+                    lo, hi = cam.get_gain_bounds()
+                    cam.set_gain_auto(Aravis.Auto.OFF)
+                    cam.set_gain(max(lo, min(hi, float(self.controls["gain_db"]))))
+            except Exception as exc:
+                print("[counter] aravis controls: %s" % exc, flush=True)
+                ok = False
+        return ok
+
+    def _panel(self, mosaic, fmt, scale=1.0):
+        bgr = _debayer(mosaic, fmt)
+        small = cv2.resize(bgr, (SERVE_W, SERVE_H), interpolation=cv2.INTER_AREA)
+        if abs(scale - 1.0) > 0.004:
+            small = cv2.convertScaleAbs(small, alpha=scale)
+        ok, enc = cv2.imencode(".jpg", small, [cv2.IMWRITE_JPEG_QUALITY, STREAM_QUALITY])
+        return enc.tobytes() if ok else None
+
+    def _ae_cap_us(self):
+        """The longest exposure allowed: the operator's choice, never over a frame period."""
+        chosen = float(self.controls.get("exposure_time_absolute", 15)) * 100.0
+        return max(50.0, min(chosen, 0.95e6 / max(1.0, ARAVIS_FPS)))
+
+    def _ae_step(self, cam, level):
+        """Feed one frame's belt level; now and then nudge exposure/gain toward the target."""
+        on = int(self.controls.get("light_adapt", 1)) != 0 and int(self.controls.get("auto_exposure", 1)) == 1
+        self.ae["on"] = on
+        if not on or self.ae_hold:
+            self._ae_acc.clear()
+            return
+        if self._ae_skip > 0:
+            self._ae_skip -= 1
+            return
+        self._ae_acc.append(level)
+        if len(self._ae_acc) < AE_FRAMES:
+            return
+        lvl = sum(self._ae_acc) / len(self._ae_acc)
+        self._ae_acc.clear()
+        target = float(self.controls.get("ae_target", AE_TARGET))
+        self.ae.update({"level": round(lvl, 1), "target": target})
+        ratio = target / max(lvl, 1.0)
+        if abs(ratio - 1.0) < AE_DEADBAND:
+            self.ae["limit"] = ""
+            return
+        exp_us, gain_db = cam.get_exposure_time(), cam.get_gain()
+        lo, hi = cam.get_gain_bounds()
+        gmax = min(hi, float(self.controls.get("ae_gain_max_db", AE_GAIN_MAX_DB)))
+        # exposure x gain is the light the sensor gets: move it a damped step
+        step = max(0.7, min(1.4, ratio ** 0.6))
+        power = exp_us * (10.0 ** (gain_db / 20.0)) * step
+        cap = self._ae_cap_us()
+        e = max(50.0, min(cap, power))
+        g = max(1.0, power / e)
+        limit = ""
+        if 20.0 * math.log10(g) > gmax:
+            g, limit = 10.0 ** (gmax / 20.0), "too dark: at maximum gain"
+        elif e <= 50.0 and power < 50.0:
+            limit = "too bright: at minimum exposure"
+        new_db = max(lo, min(gmax, 20.0 * math.log10(g)))
+        if abs(e - exp_us) > 1.0:
+            cam.set_exposure_time(e)
+        if abs(new_db - gain_db) > 0.05:
+            cam.set_gain_auto(Aravis.Auto.OFF)
+            cam.set_gain(new_db)
+        self.ae.update({"exposure_us": round(e), "gain_db": round(new_db, 1), "limit": limit})
+        self._ae_skip = AE_SETTLE_FRAMES
+
+    def _session(self):
+        cam = Aravis.Camera.new(self.dev_id)
+        self._cam = cam
+        stream = None
+        try:
+            try:
+                cam.set_pixel_format_from_string("BayerRG8")
+            except Exception:
+                pass
+            try:
+                cam.set_frame_rate(ARAVIS_FPS)
+            except Exception as exc:
+                print("[counter] aravis frame rate: %s" % exc, flush=True)
+            self.apply_controls()
+            stream = cam.create_stream(None, None)
+            payload = cam.get_payload()
+            for _ in range(12):
+                stream.push_buffer(Aravis.Buffer.new_allocate(payload))
+            fmt = cam.get_pixel_format_as_string()
+            if fmt not in _BAYER_CODES and fmt != "Mono8":
+                raise RuntimeError("unsupported pixel format %s" % fmt)
+            cam.start_acquisition()
+            self.ae.update({"exposure_us": round(cam.get_exposure_time()), "gain_db": round(cam.get_gain(), 1),
+                            "target": float(self.controls.get("ae_target", AE_TARGET))})
+            print("[counter] opened %s %dx%d %s at %.0f fps" % (self.name, cam.get_sensor_size().width,
+                  cam.get_sensor_size().height, fmt, cam.get_frame_rate()), flush=True)
+            min_dt = 1.0 / STREAM_FPS - 0.004
+            last_pub, tick, count, bad = 0.0, time.time(), 0, 0
+            while not self.stop_flag:
+                buf = stream.timeout_pop_buffer(1000000)
+                if buf is None:
+                    bad += 1
+                    if bad >= 5:
+                        raise RuntimeError("no frame for 5 s")
+                    continue
+                try:
+                    if buf.get_status() != Aravis.BufferStatus.SUCCESS:
+                        continue
+                    bad = 0
+                    w, h = buf.get_image_width(), buf.get_image_height()
+                    mosaic = np.frombuffer(buf.get_data(), np.uint8)[:w * h].reshape(h, w).copy()
+                finally:
+                    stream.push_buffer(buf)       # the stream may refill it from here on
+                self.size = (w, h)
+                now = time.time()
+                count += 1
+                if now - tick >= 2.0:
+                    self.fps = count / (now - tick)
+                    tick, count = now, 0
+                work = work_from_mosaic(mosaic)
+                scale = 1.0
+                if self.deflicker is not None:
+                    scale = 1.0 / self.deflicker.gain(float(cv2.mean(work)[0]), now)
+                    if abs(scale - 1.0) > 0.004:
+                        work = cv2.convertScaleAbs(work, alpha=scale)
+                try:
+                    self._ae_step(cam, float(cv2.mean(work)[0]))
+                except Exception as exc:
+                    print("[counter] light adaptation: %s" % exc, flush=True)
+                lazy = LazyJpeg(mosaic, fmt, scale)
+                self._latest = lazy
+                try:
+                    self.on_work(work, lazy, now)
+                except Exception as exc:              # a bad frame must not stop capture
+                    print("[counter] frame error: %s" % exc, flush=True)
+                if now - last_pub >= min_dt:
+                    last_pub = now
+                    penc = self._panel(mosaic, fmt, scale)
+                    if penc:
+                        self._publish(penc, True, "", self.fps)
+                else:
+                    with self.cond:
+                        self.stamp = now
+        finally:
+            try:
+                cam.stop_acquisition()
+            except Exception:
+                pass
+            self._cam = None
+            del stream, cam
+
+    def run(self):
+        if Aravis is None:
+            self._publish(_placeholder("NO SIGNAL", "Aravis not installed"), False, "Aravis not installed")
+            return
+        while not self.stop_flag:
+            err = ""
+            try:
+                self._session()
+            except Exception as exc:
+                err = str(exc) or exc.__class__.__name__
+                print("[counter] %s: %s" % (self.name, err), flush=True)
+            if self.stop_flag:
+                return
+            self._publish(_placeholder("NO SIGNAL", err or "camera stopped"), False, err or "stopped")
+            time.sleep(1.5)
+            if not any(c["id"] == self.dev_id for c in list_aravis_cameras()):
+                self._publish(_placeholder("NO SIGNAL", "%s went away" % self.name), False, "device removed")
+                return
+
+
 # ------------------------------------------------------------ gst camera
 class GstCamera(threading.Thread):
     """
@@ -846,7 +1296,9 @@ class GstCamera(threading.Thread):
             self.controls.update(controls)
         if not self.controls:
             return True
-        arg = ",".join("%s=%s" % (k, v) for k, v in self.controls.items())
+        arg = ",".join("%s=%s" % (k, v) for k, v in self.controls.items() if k not in GENICAM_ONLY)
+        if not arg:
+            return True
         try:
             p = subprocess.run(["v4l2-ctl", "-d", self.node, "--set-ctrl=" + arg],
                                capture_output=True, text=True, timeout=6)
@@ -1048,6 +1500,7 @@ class Reader(threading.Thread):
         super().__init__(daemon=True)
         # Not `self.run`: that is the Thread method start() calls.
         self.runstate = runstate
+        self._passes = 0             # OCR passes in the look being read (log)
         # Looks waiting to be read, in pack order. A deque (not queue.Queue)
         # so stale extra looks can be discarded when a newer pack arrives.
         self.q = collections.deque()
@@ -1209,7 +1662,16 @@ class Reader(threading.Thread):
             return dev.roi(x0, y0, x1 - x0, y1 - y0).download()
         return frame[y0:y1, x0:x1]
 
+    def _read_pass(self, *args, **kw):
+        """One GPU OCR pass; counted so the log shows what a look really cost."""
+        self._passes += 1
+        return ocr.read_pack_gpu(*args, **kw)
+
     def _process(self, job):
+        t_look = time.time()
+        if callable(job["jpg"]):                # a LazyJpeg: encoded here, off the capture thread
+            job["jpg"] = job["jpg"]()
+        self._passes = 0
         dev, frame = self._frame_of(job)
         H, W = (dev.h, dev.w) if dev is not None else frame.shape[:2]
         t = job["track"] or {"x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0}
@@ -1233,13 +1695,13 @@ class Reader(threading.Thread):
                 # pack laid the other way round), the whole pack only if both
                 # find nothing.
                 m = 0.12
-                rot_first = [self.rotate_hint] + [x for x in (0, 90, 270) if x != self.rotate_hint]
+                rot_first = [self.rotate_hint] + [x for x in READ_ROTATIONS if x != self.rotate_hint]
                 for win in (cw, {"x": 1.0 - cw["x"] - cw["w"], "y": cw["y"], "w": cw["w"], "h": cw["h"]}):
                     wx = int(px + max(0.0, win["x"] - m) * pw); wy = int(py + max(0.0, win["y"] - m) * ph)
                     ww = int(min(1.0 - max(0.0, win["x"] - m), win["w"] + 2 * m) * pw)
                     wh = int(min(1.0 - max(0.0, win["y"] - m), win["h"] + 2 * m) * ph)
                     for rot in rot_first:
-                        r = ocr.read_pack_gpu(self.gpu, dev, (wx, wy, ww, wh), expected=run.get("expected", ""),
+                        r = self._read_pass(self.gpu, dev, (wx, wy, ww, wh), expected=run.get("expected", ""),
                                               gain=self.gain, rotate=rot)
                         if r["text"]:
                             self.rotate_hint = rot       # next pack: this orientation first
@@ -1256,8 +1718,8 @@ class Reader(threading.Thread):
 
             def read_box(box, rots=None):
                 pooled, best = [], None
-                for rot in (rots if rots is not None else [self.rotate_hint] + [x for x in (0, 90, 270) if x != self.rotate_hint]):
-                    rr = ocr.read_pack_gpu(self.gpu, dev, box, expected=run.get("expected", ""),
+                for rot in (rots if rots is not None else [self.rotate_hint] + [x for x in READ_ROTATIONS if x != self.rotate_hint]):
+                    rr = self._read_pass(self.gpu, dev, box, expected=run.get("expected", ""),
                                            gain=self.gain, rotate=rot)
                     got = rr.get("all_lines") or []
                     if len(got) > best_rot["n"]:
@@ -1492,9 +1954,13 @@ class Reader(threading.Thread):
         if DEBUG_ON and publish:
             self._debug_save(job["n"], dev if dev is not None else frame, (px, py, pw, ph), r, thumb, raw=job["jpg"])
 
-        print("[reader] pack %d attempt %d: %r conf %.0f rot %d in %d ms (%d reads)%s" % (
+        # "in N ms" is the pass that produced the result (unchanged); the
+        # bracket is the whole look: every pass, the verdict and the thumbnail.
+        print("[reader] pack %d attempt %d: %r conf %.0f rot %d in %d ms (%d reads)%s [look %d ms, %d passes, rec %s]" % (
             job["n"], job["attempt"], r["text"].replace("\n", " | "), r["conf"], r["rotate"],
-            r["ms"], r["reads"], (" " + r["error"]) if r["error"] else ""), flush=True)
+            r["ms"], r["reads"], (" " + r["error"]) if r["error"] else "",
+            int((time.time() - t_look) * 1000), self._passes,
+            getattr(self.gpu, "rec_mode", "-") if self.gpu is not None else "cpu"), flush=True)
 
     def _process_count(self, job, frame, pack, run):
         """Piece counting instead of reading: how many gums are in the strip."""
@@ -1621,6 +2087,9 @@ class Reader(threading.Thread):
                     # how the engines' outputs reach the CPU, and the last
                     # reason a GPU step fell back to the CPU ("" when none)
                     "gpu_io": (getattr(gpu, "io_mode", "") if gpu is not None else ""),
+                    # single-line or batched recogniser, and why not batched
+                    "rec_mode": (getattr(gpu, "rec_mode", "") if gpu is not None else ""),
+                    "rec_batch_reason": (getattr(gpu, "rec_batch_reason", "") if gpu is not None else ""),
                     "ocr_fallback": self.fallback}
 
     def thumb(self, n=None):
@@ -1634,6 +2103,8 @@ class Reader(threading.Thread):
 
 # ------------------------------------------------------------------- service
 class Service:
+    inside_frames = INSIDE_FRAMES      # raised for a faster camera (see _supervise)
+
     def __init__(self):
         self.gate = self._load_gate()
         th = self._load_thresholds()
@@ -1649,6 +2120,8 @@ class Service:
         self.sensor_trigger_enabled = self.proximity.enabled and self.proximity.available
         self.counter.on_count = None if self.sensor_trigger_enabled else self.run.bump
         self.reader = Reader(self.run)
+        self.motor = self._load_motor()
+        self.motor_last_request = None
         from reports_integration import ReportsIntegration
         self.reports = ReportsIntegration("/mnt/proinspect-data/proinspect.db")
         self._reports_initialized = False
@@ -1670,6 +2143,7 @@ class Service:
             if expected and expected != snap0["expected"]:
                 self.run.start(snap0["product"], snap0["recipe"], expected=expected, rotate=rotate)
         self.transit = None          # the pack currently being watched for a read
+        self.inside_frames = INSIDE_FRAMES
         self.gst_failed = False
         self.gst_reason = ""         # why capture is on the CPU path (status), "" when it is not
         if self.counter.load_reference(BELT_FILE):
@@ -1691,8 +2165,18 @@ class Service:
 
     def close(self):
         """Release the GPU engines and the GPIO line; safe to call twice."""
+        cam = self.cam
+        if isinstance(cam, AravisCamera):
+            # Aravis's C++ stream thread aborts the process if it is still
+            # alive at interpreter exit: stop and join it first.
+            cam.stop_flag = True
+            cam.join(timeout=4.0)
         self.reader.close()
         self.proximity.close()
+        try:
+            self.motor.close()
+        except Exception as exc:
+            print("[motor] close: %s" % exc, flush=True)
 
     def _load_gpu_ocr(self):
         if ppocr is None or not ppocr.available():
@@ -1902,6 +2386,18 @@ class Service:
                         sample = ""
                     return sample, int(r.get("rotate", 0) or 0)
         return "", 0
+
+    @staticmethod
+    def catalogue_has(product, recipe):
+        """True only when this product/recipe pair is in the shipped catalogue."""
+        if not product or not recipe:
+            return False
+        try:
+            cat = json.loads(CATALOGUE.read_text())
+        except (OSError, ValueError):
+            return False
+        return any(p.get("id") == product and any(r.get("id") == recipe for r in p.get("recipes", []))
+                   for p in cat.get("products", []))
 
     def _load_code_window(self, product):
         try:
@@ -2196,6 +2692,9 @@ class Service:
                 self.reports_queue.task_done()
 
     def stop_run(self):
+        # Ask the conveyor to stop first. The inspection run is closed whatever
+        # the drive answers; the answer is reported, never assumed.
+        self._motor_on_run_stop()
         self._reports_switching = True
         try:
             snap = self.run.snapshot()
@@ -2209,7 +2708,13 @@ class Service:
         finally:
             self._reports_switching = False
 
-    def start_run(self, product, recipe):
+    def start_run(self, product, recipe, conveyor=False):
+        """
+        Begin (or re-attach to) the inspection run. The conveyor is only asked
+        to start when `conveyor` is true, which the panel sends once, for the
+        operator's own "Load recipe & start" press: reloading or returning to
+        the run screen re-attaches to the run and never starts the belt.
+        """
         self._reports_switching = True
         try:
             # Drain queued writes before changing the active Reports batch.
@@ -2226,9 +2731,68 @@ class Service:
                 self.reader.rotate_hint = rotate
                 self.transit = None
             self._ensure_reports_batch(snap)
+            # Conveyor last: a refused or failed start leaves the inspection run
+            # exactly as it was before motor control existed. The belt is only
+            # asked to move for a product/recipe the catalogue knows.
+            if conveyor:
+                if self.catalogue_has(product, recipe):
+                    self._motor_on_run_start()
+                else:
+                    self._motor_request("start", refused="no valid recipe loaded (product %r, recipe %r "
+                                                         "not in the catalogue); conveyor not started"
+                                                         % (product, recipe))
             return snap
         finally:
             self._reports_switching = False
+
+    # -- conveyor drive ------------------------------------------------------
+    # Everything the counter knows about the motor goes through these four
+    # methods. They never raise: a drive problem is reported in /status, it
+    # does not touch counting, reading, recipes or the camera.
+    def _load_motor(self):
+        if motor_control is None:
+            return _MotorUnavailable("motor_control module failed to import")
+        try:
+            m = motor_control.load_controller(MOTOR_FILE)
+            m.start()
+            return m
+        except Exception as exc:
+            print("[motor] controller failed to initialise: %s" % exc, flush=True)
+            return _MotorUnavailable(str(exc))
+
+    def _motor_request(self, action, refused=None):
+        """Send start/stop to the controller, or record `refused` without sending anything."""
+        try:
+            if refused:
+                r = {"accepted": False, "reason": refused, "state": self.motor.status().get("state", "UNKNOWN")}
+            else:
+                r = self.motor.request_start() if action == "start" else self.motor.request_stop()
+        except Exception as exc:
+            r = {"accepted": False, "reason": refused or "motor control error: %s" % exc, "state": "UNKNOWN"}
+        r = dict(r)
+        r["action"] = action
+        r["at"] = time.time()
+        self.motor_last_request = r
+        if not r.get("accepted"):
+            print("[motor] %s not sent: %s" % (action, r.get("reason")), flush=True)
+        return r
+
+    def _motor_on_run_start(self):
+        return self._motor_request("start")
+
+    def _motor_on_run_stop(self):
+        return self._motor_request("stop")
+
+    def _motor_status(self):
+        try:
+            s = dict(self.motor.status())
+        except Exception as exc:
+            s = {"mode": "unavailable", "available": False, "state": "UNAVAILABLE",
+                 "label": "Motor control unavailable", "connected": False, "stale": False,
+                 "fault": "motor control error: %s" % exc, "drive": None, "request": {"kind": "none"},
+                 "hardware_enabled": False, "simulated": False}
+        s["last_request"] = getattr(self, "motor_last_request", None)
+        return s
 
     # -- camera --------------------------------------------------------------
     def _on_frame(self, jpg, now):
@@ -2264,6 +2828,10 @@ class Service:
         cam = self.cam
         if cam is not None and hasattr(cam, "want_full"):
             cam.want_full(self.counter.snapshot()[0] or self.transit is not None or self.focusing)
+        if cam is not None and hasattr(cam, "ae_hold"):
+            # light adaptation meters the empty belt only, never a pack
+            snap = self.counter.snapshot()
+            cam.ae_hold = bool(snap[0] or snap[2] is not None or self.transit is not None or self.focusing)
 
         if work is None or jpg is None:
             return
@@ -2322,6 +2890,9 @@ class Service:
             x1, y1 = int((track["x"] + track["w"]) * w), int((track["y"] + track["h"]) * h)
             crop = work[y0:y1, x0:x1]
             sharp = _sharpness(crop)
+            # A frame caught in a dark phase of the pulsing light was boosted by
+            # the flicker correction: its noise reads as sharpness. Rate it down.
+            sharp /= max(1.0, getattr(jpg, "scale", 1.0))
             inside = (track["x"] > 0.02 and track["y"] > 0.02
                       and track["x"] + track["w"] < 0.98 and track["y"] + track["h"] < 0.98
                       and track["w"] * track["h"] > 0.01)
@@ -2332,7 +2903,7 @@ class Service:
             tr["inside"] = tr["inside"] + 1 if inside else 0
             tr["max_sharp"] = max(tr.get("max_sharp", 0.0), sharp if inside else 0.0)
             sharp_enough = inside and sharp >= SHARP_FRACTION * tr["max_sharp"]
-            if tr["fired"] == 0 and tr["inside"] >= INSIDE_FRAMES and sharp_enough:
+            if tr["fired"] == 0 and tr["inside"] >= self.inside_frames and sharp_enough:
                 self._fire(tr, 1, now)
             elif (gpu and 0 < tr["fired"] < max_attempts and sharp_enough
                   and now - tr["fired_at"] >= GPU_ATTEMPT_GAP and self.reader.backlog() == 0):
@@ -2385,10 +2956,16 @@ class Service:
                 found = list_cameras()
                 if found:
                     pick = self._pick_camera(found)
-                    if CAPTURE == "gst" and not self.gst_failed:
+                    ratio = 1.0
+                    if pick.get("backend") == "aravis":
+                        cam = AravisCamera(pick, self._on_work, self.camera_controls)
+                        ratio = ARAVIS_FPS / 30.0
+                    elif CAPTURE == "gst" and not self.gst_failed:
                         cam = GstCamera(pick, self._on_work, self.camera_controls)
                     else:
                         cam = Camera(pick, self._on_frame, self.camera_controls)
+                    self.counter.scale_frame_rate(ratio)
+                    self.inside_frames = max(INSIDE_FRAMES, int(round(INSIDE_FRAMES * max(1.0, ratio))))
                     cam.start()
                     with self.cam_lock:
                         self.cam = cam
@@ -2432,6 +3009,7 @@ class Service:
             "proximity": self.proximity.status(),
             "proximity_trigger": self.sensor_trigger_enabled,
             "proximity_pending": self.sensor_pending,
+            "motor": self._motor_status(),
             "now": time.time(),
         }
         s.update(self.reader.status())
@@ -2556,6 +3134,38 @@ class _Diagnostics:
 DIAGNOSTICS = _Diagnostics()
 
 
+# Routes that can move the conveyor (or re-arm it after a fault). Served only to
+# requests from this machine: the kiosk loads the HMI from 127.0.0.1, so the
+# panel keeps working while other devices on the network cannot drive the belt.
+CONVEYOR_ROUTES = ("/run/start", "/run/stop", "/motor/clear_fault")
+# Loopback alone does not stop a web page shown in a browser on this machine
+# from firing these routes with an <img> or a form. The panel's own fetches
+# carry this header, which no plain cross-origin request can: a page from
+# another origin would need a CORS preflight, and this server answers no
+# OPTIONS. The Host check turns away DNS-rebinding pages (Host is their name).
+PANEL_HEADER = "X-ProInspect-Panel"
+PANEL_HOSTS = ("127.0.0.1", "localhost", "[::1]",
+               "192.168.50.1")   # the Jetson's address on the HMI Pi's direct ethernet link
+# The station panel now runs on a Raspberry Pi wired straight to the Jetson
+# (enP8p1s0, 192.168.50.0/24). Only that one address counts as the panel;
+# any other network client (Wi-Fi laptops, etc.) is still refused.
+PANEL_PEERS = ("192.168.50.2",)
+
+
+def is_loopback(host):
+    host = str(host or "")
+    if host.startswith("::ffff:"):
+        host = host[len("::ffff:"):]
+    return host == "::1" or host.startswith("127.")
+
+
+def is_panel_peer(host):
+    host = str(host or "")
+    if host.startswith("::ffff:"):
+        host = host[len("::ffff:"):]
+    return is_loopback(host) or host in PANEL_PEERS
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -2582,6 +3192,21 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
         except (BrokenPipeError, ConnectionResetError):
             pass                        # the panel closed its poll early; nothing to report
+
+    def _from_panel(self):
+        """True when the request comes from this machine or the HMI Pi (the station panel)."""
+        return is_panel_peer(self.client_address[0] if self.client_address else "")
+
+    def _conveyor_refusal(self):
+        """Why this request may not touch the conveyor, or None for the panel itself."""
+        if not self._from_panel():
+            return "conveyor control is only allowed from the station panel"
+        host = str(self.headers.get("Host", "")).strip().lower()
+        if host not in PANEL_HOSTS and host not in ["%s:%d" % (h, PORT) for h in PANEL_HOSTS]:
+            return "conveyor control refused: unexpected Host %r" % host
+        if self.headers.get(PANEL_HEADER) != "1":
+            return "conveyor control refused: request did not come from the panel page"
+        return None
 
     def _json(self, obj, code=200):
         self._send(json.dumps(obj).encode(), "application/json", code)
@@ -2627,6 +3252,16 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     self._json({"ok": False, "error": "not found"}, 404)
 
+        elif path == "/frame.jpg":
+            # The latest full-resolution camera frame, the camera's own MJPEG
+            # untouched: what the pharma inspection engine on this machine reads.
+            cam = svc.camera()
+            raw = getattr(cam, "raw", None) if (cam is not None and cam.online) else None
+            if raw:
+                self._send(raw, "image/jpeg")
+            else:
+                self._json({"ok": False, "error": "no camera frame"}, 503)
+
         elif path == "/snapshot.jpg":
             cam = svc.camera()
             got = cam.wait_frame(-1, timeout=1.5) if cam and cam.online else None
@@ -2658,15 +3293,32 @@ class Handler(BaseHTTPRequestHandler):
             except (BrokenPipeError, ConnectionResetError, OSError):
                 pass
 
+        elif path in CONVEYOR_ROUTES and self._conveyor_refusal():
+            # The conveyor moves a real belt: only the station's own panel
+            # (the kiosk page, on this machine) may start, stop or clear it.
+            self._json({"ok": False, "error": self._conveyor_refusal()}, 403)
+
         elif path == "/run/start":
-            self._json({"ok": True, "run": svc.start_run(p.get("product", "")[:80],
-                                                          p.get("recipe", "")[:80])})
+            conveyor = p.get("conveyor") == "1"
+            run = svc.start_run(p.get("product", "")[:80], p.get("recipe", "")[:80], conveyor=conveyor)
+            # The drive's answer (accepted, or why not) goes back to the press that asked.
+            self._json({"ok": True, "run": run, "motor": svc.motor_last_request if conveyor else None})
         elif path == "/run/stop":
-            self._json({"ok": True, "run": svc.stop_run()})
+            run = svc.stop_run()
+            self._json({"ok": True, "run": run, "motor": svc.motor_last_request})
         elif path == "/run/reset":
             svc.reader.clear()
             svc.transit = None
             self._json({"ok": True, "run": svc.run.reset()})
+
+        elif path == "/motor/status":
+            self._json(svc._motor_status())
+        elif path == "/motor/clear_fault":
+            # Operator acknowledgement only: nothing restarts, a new /run/start is needed.
+            try:
+                self._json({"ok": True, "motor": svc.motor.clear_fault()})
+            except Exception as exc:
+                self._json({"ok": False, "error": "motor control error: %s" % exc}, 500)
 
         elif path == "/gate/get":
             self._json(svc.gate)

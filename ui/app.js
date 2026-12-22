@@ -31,8 +31,12 @@
     if (!hm) return;
     function tick(){
       var d = new Date();
-      hm.textContent = pad(d.getHours()) + ':' + pad(d.getMinutes());
-      if (dt) dt.textContent = DAYS[d.getDay()]+' '+d.getDate()+' '+MONTHS[d.getMonth()];
+      // Write only on change: the text is the same 59 ticks a minute, and every
+      // write is a relayout and repaint of the page.
+      var t = pad(d.getHours()) + ':' + pad(d.getMinutes());
+      var day = DAYS[d.getDay()]+' '+d.getDate()+' '+MONTHS[d.getMonth()];
+      if (hm.textContent !== t) hm.textContent = t;
+      if (dt && dt.textContent !== day) dt.textContent = day;
     }
     tick(); setInterval(tick, 1000);
   }
@@ -183,10 +187,76 @@
     });
   }
 
+  // ------------------------------------------------------------ mode switch
+  // Food and Pharma are two applications: the food HMI is served by the
+  // Jetson, the pharma dashboard by the pharma service on the panel. A page
+  // declares its mode with <html data-mode="...">, food when absent; the
+  // switch in the top bar takes the panel to the other one, and the theme
+  // (app.css, html[data-mode]) follows: food blue, pharma green.
+  var FOOD_URL = 'http://192.168.50.1:8080/';
+  var PHARMA_URL = 'http://127.0.0.1:8090/';
+  App.mode = document.documentElement.getAttribute('data-mode') || 'food';
+
+  var MODE_ICONS = {
+    // a carton
+    food: '<path d="M3 7.5 12 3l9 4.5v9L12 21l-9-4.5v-9Z"/><path d="M3 7.5 12 12l9-4.5M12 12v9"/>',
+    // a capsule
+    pharma: '<rect x="2.6" y="8" width="18.8" height="8" rx="4" transform="rotate(-35 12 12)"/><path d="m9.4 8.3 5.2 7.4"/>'
+  };
+
+  function initMode(){
+    var bar = document.querySelector('.topbar');
+    if (!bar || document.getElementById('modeSwitch')) return;
+    var sw = document.createElement('div');
+    sw.className = 'modesw'; sw.id = 'modeSwitch';
+    sw.innerHTML = ['food', 'pharma'].map(function(m){
+      return '<button type="button" data-m="' + m + '" class="' + (m === App.mode ? 'on' : '') + '">' +
+        '<svg viewBox="0 0 24 24">' + MODE_ICONS[m] + '</svg>' + (m === 'food' ? 'Food' : 'Pharma') + '</button>';
+    }).join('');
+    // before the user chip when the page has one, else before the brand
+    bar.insertBefore(sw, bar.querySelector('.user') || bar.querySelector('.brand'));
+    var busy = false;
+    sw.addEventListener('click', function(e){
+      var b = e.target.closest && e.target.closest('button[data-m]');
+      if (!b || busy || b.dataset.m === App.mode) return;
+      var target = b.dataset.m === 'food'
+        ? (App.mode === 'food' ? location.origin + '/' : FOOD_URL)
+        : PHARMA_URL;
+      busy = true;
+      sw.classList.add('going');
+      // Check the other side answers first: a dead link would leave the
+      // kiosk on its "connecting" page instead of here.
+      var done = false;
+      var fail = setTimeout(function(){ if (!done) { done = true; refused(b.dataset.m); } }, 2500);
+      fetch(target, {mode: 'no-cors', cache: 'no-store'}).then(function(){
+        if (done) return; done = true; clearTimeout(fail); location.href = target;
+      }, function(){
+        if (done) return; done = true; clearTimeout(fail); refused(b.dataset.m);
+      });
+    });
+    function refused(m){
+      busy = false; sw.classList.remove('going');
+      toast((m === 'food' ? 'Food inspection (Jetson)' : 'Pharma service') + ' is not reachable. Staying on ' + App.mode + '.');
+    }
+  }
+
+  var toastTimer = null;
+  function toast(msg){
+    var t = document.getElementById('appToast');
+    if (!t) { t = document.createElement('div'); t.id = 'appToast'; t.className = 'toast'; document.body.appendChild(t); }
+    t.textContent = msg; t.classList.add('on');
+    clearTimeout(toastTimer); toastTimer = setTimeout(function(){ t.classList.remove('on'); }, 4000);
+  }
+  App.toast = toast;
+
   // ------------------------------------------------------------- shell
   function initLogo(){
     var l = document.getElementById('logo');
-    if (l) l.addEventListener('load', function(){ l.classList.add('ready'); });
+    if (!l) return;
+    // A cached logo can finish loading before this runs, and its load event
+    // is then never seen: check for that too.
+    if (l.complete && l.naturalWidth) { l.classList.add('ready'); return; }
+    l.addEventListener('load', function(){ l.classList.add('ready'); });
   }
 
   // Injected by the kiosk host once the page has loaded.
@@ -200,7 +270,7 @@
   };
 
   document.addEventListener('DOMContentLoaded', function(){
-    initLogo(); startClock(); initPower();
+    initLogo(); startClock(); initPower(); initMode();
     // An appliance screen never shows a context menu or a drag ghost.
     document.addEventListener('contextmenu', function(e){ e.preventDefault(); });
     document.addEventListener('dragstart',   function(e){ e.preventDefault(); });

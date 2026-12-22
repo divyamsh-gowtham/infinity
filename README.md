@@ -248,3 +248,112 @@ blank panel on a factory floor is indistinguishable from a dead machine. For the
 same reason `kiosk.py` reloads the page if the web process dies, and systemd
 restarts the unit if the process exits.
 
+
+## Conveyor drive (motor control)
+
+`motor_control.py` talks to the Nidec Commander C200 conveyor drive over the
+ZK-U485 USB-to-RS485 converter (CH340, `/dev/ttyUSB0`) using the drive's own
+CT Modbus RTU protocol, with the standard library only. The counter service
+calls it from the existing `/run/start` and `/run/stop` handlers, so **Load
+recipe & start** and **Stop run** on the panel also request the conveyor to
+start and stop - when, and only when, hardware control has been enabled.
+Only that press starts the belt: the recipe screen sends `start=1`, the run
+screen turns it into `/run/start?...&conveyor=1` once and drops it from its
+address, so reloading or returning to the run screen re-attaches to the run
+without starting the conveyor. `/run/start`, `/run/stop` and
+`/motor/clear_fault` answer only requests from this machine (the kiosk panel)
+that also carry `Host: 127.0.0.1` / `localhost` and the header
+`X-ProInspect-Panel: 1`, which the run screen's own fetches send; anything
+else gets 403 and nothing happens. The header is what stops another web page
+in a browser on this machine (an `<img>`, a link, a form) from firing these
+routes: a cross-origin page cannot add it without a CORS preflight, and the
+service answers no `OPTIONS`. Any local process or logged-in user (SSH, xrdp,
+a forwarded port) can still send it: this is not authentication.
+A conveyor start is only sent for a product/recipe pair that is in
+`ui/data/products.json`. `/run/start` and `/run/stop` return the drive's
+answer under `"motor"` (`accepted` and `reason`); the run screen shows a refusal
+with its reason, "start requested" until the drive's feedback says running,
+and after **Stop run** it stays on screen until the drive itself reports
+stopped. If the stop was not sent, the drive reports a fault, or feedback is
+lost, the reason is shown and Stop is re-armed.
+After a service restart, a drive that the previous session left on the stop
+word (06.042 bit 7 set, no run bit) keeps being held on it: the keep-alive
+never clears bit 7, which would hand the run command back to the terminals.
+A drive fresh from power-up (06.042 = 0) is left as the drive has it.
+The inspection run itself never waits on the drive: a refused or failed
+request is reported in `/status` (`motor` key) and on the run screen's
+"Conveyor" chip, and counting, reading and the camera carry on as before.
+
+Configuration is `config/motor.json` (site data, not committed):
+
+| key | meaning |
+|---|---|
+| `mode` | `disabled` (default), `mock` (in-process drive simulator, no serial port) or `hardware` |
+| `hardware_enabled` | must also be `true` for `hardware` mode to open the port |
+| `port`, `baud`, `serial_mode`, `slave_address` | read off the drive: Pr 43 (baud), Pr 44 (address), Pr 11.024 (e.g. `"8.2NP"`); `null` until then |
+| `max_frequency_hz` | the site's permitted belt speed limit, 0 < x <= 550 |
+| `timeout_s`, `poll_interval_s`, `start_confirm_s`, `stop_confirm_s` | link timing and how long feedback may take |
+| `stop_on_shutdown` | write the stop word when the service exits while a run is requested (default `true`) |
+| `watchdog` | service the drive's control-word watchdog (06.042 bit 14) every poll (default `true`, see below) |
+| `reset_watchdog_trip_on_start` | an SCL trip found while the drive is idle is reset by the next operator start, and only then (default `true`) |
+
+Any unset or invalid hardware setting puts the controller in `FAULT`
+("configuration invalid"); it never falls back to another mode. The only
+register the software writes is the volatile Control Word (Pr 06.042):
+`0x0083` run forward, `0x0081` stop. Control Word Enable (Pr 06.043) must be
+set to 1 on the drive by the commissioning engineer; the software reads it and
+refuses to run while it is 0. States: `DISABLED`, `DISCONNECTED`, `READY`,
+`START_REQUESTED`, `RUNNING` (drive Status Word 10.040 confirms active),
+`STOP_REQUESTED`, `STOPPED` (confirmed), `FAULT` (latched: comms loss, trip,
+unexpected stop, unconfirmed start/stop). `GET /motor/clear_fault` is the
+operator's acknowledgement; nothing restarts on its own. From the poll that
+detects a fault, and after any lost link, the software writes and keeps
+re-sending the stop word (`0x0081`), never the run word: a trip reset at the
+drive (keypad or auto-reset, Pr 10.034) therefore leaves the belt stopped, the
+stop word is re-sent on reconnect even with the watchdog off, clearing a fault
+is refused while the drive is still turning, and only a fresh operator start
+writes `0x0083` again. Each poll reads the drive first and services the
+watchdog after, so a keep-alive never carries a stale run word.
+
+**Stale run word.** 06.042 is volatile but keeps its last value as long as the
+drive has power, so a process that died mid-run (kill -9, crash, Jetson power
+loss, converter unplugged) leaves `0x0083` behind; the watchdog trips SCL, but a
+later trip reset would run the belt on that word. Every connection therefore
+reads 06.042 first and replaces any run command with the stop word; if the
+drive was turning on it, that is a latched FAULT. The gap that remains is the
+time before a new process connects: only the drive can close it (Pr 10.034 = 0,
+no auto-reset; reset trips only with the service running).
+
+**Speed limit.** `max_frequency_hz` is enforced against the drive: its Maximum
+Reference Clamp (01.006, read only) is read at connect and again before every
+start, and a start is refused if the clamp is above the site limit or cannot be
+read. An output frequency above the limit while running is a FAULT and the stop
+word. The software still writes no speed reference.
+
+**Watchdog.** With `watchdog: true` every poll writes two control words, the
+current base word with bit 14 clear and then set. The first such edge arms the
+drive's control-word watchdog; from then on the drive trips `SCL` (trip 30) and
+the load coasts to a stop if it goes 1 s without an edge (Parameter Reference
+Guide, 06.042 bit 14). That is what stops the belt if the Jetson, the service,
+the converter or the cable fails mid-run; the software itself cannot. The
+watchdog can only be disarmed by that trip, so a deliberate counter restart in
+hardware mode also leaves the drive showing `SCL` with the belt stopped. The
+controller treats an `SCL` found while the drive is idle as "Ready, reset on
+next start": the operator's Load recipe & start first writes a reset edge
+(`0x2081`, no run bit set) and continues only once the drive reports OK. Any
+other trip code is never reset by software. In hardware mode validation
+requires `poll_interval_s + 2*timeout_s <= 0.85` (shipped 0.4 and 0.2) so that
+one lost frame cannot cause a nuisance trip. None of this has been exercised
+on the real drive yet; it is verified against the documentation and the
+simulator only.
+
+```
+http://127.0.0.1:8080/motor/status         the motor part of /status
+http://127.0.0.1:8080/motor/clear_fault    acknowledge a latched fault
+python3 tests_motor.py                     protocol, state machine and hook tests on the simulator
+```
+
+Reference: Commander C200/C300 Control User Guide 0478-0535-02 issue 2 (serial
+port 4.2.1, CT Modbus RTU 8.6) and Commander C200 Parameter Reference Guide
+01.06.00.02 (06.042, 06.043, 10.040, 06.010, 11.020-11.027), copies in
+`/home/jark/motor-docs/`.

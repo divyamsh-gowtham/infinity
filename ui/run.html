@@ -10,9 +10,13 @@
     position:relative;z-index:1;flex:1;min-height:0;
     display:grid;grid-template-columns:1fr 372px;gap:16px;padding:16px 24px;
   }
+  /* No box-shadow on these two panels. They cover most of the screen, and with
+     the shadow every text change (the clock, the count, the presence value)
+     made WebKit repaint them: the main thread sat at 100% of a core on this
+     screen and touches queued behind it. The border carries the edge. */
   .panel{
     background:var(--card);border:1px solid var(--line);border-radius:var(--r);
-    box-shadow:var(--sh-1);display:flex;flex-direction:column;min-height:0;overflow:hidden;
+    display:flex;flex-direction:column;min-height:0;overflow:hidden;
   }
   .panel > h2{
     flex:0 0 auto;padding:13px 18px;border-bottom:1px solid var(--line-soft);
@@ -159,6 +163,11 @@
 
   .acts{padding:8px 14px;display:flex;gap:8px;margin-top:auto}
   .acts .btn{flex:1;text-align:center;margin:0;padding:12px 8px;font-size:14px}
+  .mmsg{display:none;margin:8px 14px 0;padding:8px 10px;border-radius:10px;font-size:13px;line-height:1.35}
+  .mmsg.on{display:block}
+  .mmsg.warn{background:var(--warn-soft);color:var(--warn)}
+  .mmsg.bad{background:var(--fail-soft);color:var(--fail)}
+
 </style>
 </head>
 <body>
@@ -240,6 +249,7 @@
       <div class="rc" id="jobRec">&mdash;</div>
       <div class="kv" id="rate">&mdash;</div>
     </div>
+    <div class="mmsg" id="motorMsg"></div>
     <div class="acts">
       <button class="btn" id="btnReset">Reset count</button>
       <button class="btn danger" id="btnStop">Stop run</button>
@@ -247,9 +257,12 @@
   </div>
 </div>
 
+
+
 <div class="botbar">
   <span class="st off" id="stCam"><span class="d"></span>Camera</span>
   <span class="st off" id="stSvc"><span class="d"></span>Counter service</span>
+  <span class="st off" id="stMotor"><span class="d"></span><span id="stMotorText">Conveyor</span></span>
   <span class="unit" id="unit">&mdash;</span>
   <span class="spacer"></span>
   <span class="by">ProInspect Systems &middot; <span id="ver">v0.1.0</span></span>
@@ -259,8 +272,10 @@
 <script>
 (function(){
   'use strict';
-  var SVC = 'http://127.0.0.1:8080';
-  var POLL_MS = 200;                 // fast enough to feel live; every DOM write is a repaint
+  // The service that served this page (the Jetson, also when shown on the HMI Pi);
+  // 127.0.0.1 only for the old file:// kiosk.
+  var SVC = /^https?:$/.test(location.protocol) ? location.origin : 'http://127.0.0.1:8080';
+  var POLL_MS = 500;                 // live enough for a count; every DOM write is a repaint
 
   function $(i){ return document.getElementById(i); }
   function esc(s){
@@ -273,6 +288,11 @@
     return m ? decodeURIComponent(m[1]) : null;
   }
   function j(u){ return fetch(u, {cache:'no-store'}).then(function(r){ return r.json(); }); }
+  // Conveyor routes (/run/start, /run/stop) carry the panel header; the
+  // service refuses them without it, so no other page can fire them.
+  function jc(u){
+    return fetch(u, {cache:'no-store', headers:{'X-ProInspect-Panel':'1'}}).then(function(r){ return r.json(); });
+  }
   function setText(el, v){ if (el.textContent !== v) el.textContent = v; }
   function setHTML(el, v){ if (el.__html !== v) { el.__html = v; el.innerHTML = v; } }
   function setClass(el, v){ if (el.className !== v) el.className = v; }
@@ -306,8 +326,31 @@
     $('nosvc').className = 'nosvc' + (up ? '' : ' on');
     if (!up) { $('camPill').textContent = why || 'no service'; $('camPill').className = 'pill bad'; }
   }
-  j(SVC + '/run/start?product=' + encodeURIComponent(PID) + '&recipe=' + encodeURIComponent(RID))
-    .then(function(){ setSvc(true); })
+  // The conveyor starts only for the operator's "Load recipe & start" press
+  // (start=1 from the recipe screen). The flag is dropped from the address at
+  // once, so a reload, a crash recovery or coming back to this screen
+  // re-attaches to the run without starting the belt.
+  var START = param('start') === '1';
+  if (START && window.history && history.replaceState) {
+    history.replaceState(null, '', 'run.html?product=' + encodeURIComponent(PID) + '&recipe=' + encodeURIComponent(RID));
+  }
+  // The drive's answer is shown as given: "requested" until its own feedback
+  // says running, and a refusal with the reason the service gave.
+  var lastMotor = null, startPending = false, stopWait = false;
+  function setMotorMsg(text, cls){
+    setText($('motorMsg'), text || '');
+    setClass($('motorMsg'), 'mmsg' + (text ? ' on ' + (cls || '') : ''));
+  }
+  function motorOff(m){ return !m || m.state === 'DISABLED' || m.state === 'UNAVAILABLE' || m.available === false; }
+  jc(SVC + '/run/start?product=' + encodeURIComponent(PID) + '&recipe=' + encodeURIComponent(RID) + (START ? '&conveyor=1' : ''))
+    .then(function(r){
+      setSvc(true);
+      if (r && r.ok === false) { setMotorMsg('Run not started: ' + (r.error || 'refused by the service'), 'bad'); return; }
+      var m = r && r.motor;
+      if (!START || !m || motorOff(m)) return;
+      if (m.accepted) { startPending = true; setMotorMsg('Conveyor start requested — waiting for drive feedback', 'warn'); }
+      else setMotorMsg('Conveyor not started: ' + (m.reason || 'refused'), 'bad');
+    })
     .catch(function(){ setSvc(false, 'no service'); });
 
   // ---- live feed -------------------------------------------------------------
@@ -382,6 +425,7 @@
     j(SVC + '/camera/focus').catch(function(){});
   });
 
+
   // ---- status poll -----------------------------------------------------------
   var lastCount = null, lastGate = null, gateKey = '', trackKey = '', lastBar = -1, misses = 0;
   function apply(s){
@@ -406,6 +450,38 @@
     setText($('elapsed'), run.active ? 'running ' + fmtDur(run.elapsed || 0) : 'stopped');
     setText($('rate'), run.active ? (run.per_min || 0) + ' / min' : '—');
     renderOcr(s.ocr || {}, s.ocr_log || [], run);
+
+    // Conveyor drive. A service without the motor key predates motor control:
+    // say so rather than guess. Only the drive's own feedback turns the dot green.
+    var m = s.motor, mEl = $('stMotor'), mTxt = $('stMotorText');
+    if (!m) { setClass(mEl, 'st off'); setText(mTxt, 'Conveyor: not available'); }
+    else {
+      var mc = 'st off';
+      if (m.state === 'RUNNING' && m.connected && !m.stale) mc = 'st ok';
+      else if (m.state === 'FAULT' || m.state === 'START_REQUESTED' || m.state === 'STOP_REQUESTED' || (m.available && m.stale)) mc = 'st warn';
+      setClass(mEl, mc);
+      var ml = String(m.label || m.state || '\u2014');
+      if (ml.length > 70) ml = ml.slice(0, 67) + '\u2026';
+      setText(mTxt, 'Conveyor: ' + ml + (m.simulated ? ' (simulated)' : ''));
+    }
+    lastMotor = m || null;
+    var mLive = !!(m && m.connected && !m.stale);
+    if (startPending && m) {
+      if (m.state === 'RUNNING' && mLive) { startPending = false; setMotorMsg(''); }
+      else if (m.state === 'FAULT' || (m.available && !mLive)) {
+        startPending = false; setMotorMsg('Conveyor start failed: ' + String(m.label || m.state), 'bad');
+      }
+    }
+    if (stopWait && m) {
+      // Only the drive's feedback ends the wait; a sent stop is not a stop.
+      if (m.state === 'STOPPED' && mLive) { stopWait = false; location.href = backTo(); }
+      else if (m.state === 'FAULT' && mLive && m.drive && !m.drive.active) {
+        stopFailed('the drive reports it has stopped, but a fault is latched: ' + (m.fault || '') + '. Use Back to leave.');
+      }
+      else if (m.state === 'FAULT' || !mLive) {
+        stopFailed(String(m.label || m.state) + '. Check the belt; use the emergency stop if it is still moving.');
+      }
+    }
 
     // Camera + belt state.
     var online = !!camS.online;
@@ -539,10 +615,29 @@
     if (!svcUp) return;
     j(SVC + '/run/reset').catch(function(){});   // the next poll shows the zero
   });
+  function backTo(){ return 'recipes.html' + (PID ? '?product=' + encodeURIComponent(PID) : ''); }
+  function stopFailed(why){
+    stopWait = false;
+    var b = $('btnStop');
+    b.disabled = false; setText(b, 'Stop again');
+    setMotorMsg('Conveyor stop not confirmed: ' + why, 'bad');
+  }
+  // Stop leaves this screen only once the drive confirms it has stopped; until
+  // then the button stays here (re-armed on any failure) so it can be pressed again.
   $('btnStop').addEventListener('click', function(){
-    var back = 'recipes.html' + (PID ? '?product=' + encodeURIComponent(PID) : '');
-    this.disabled = true;
-    j(SVC + '/run/stop').catch(function(){}).then(function(){ location.href = back; });
+    var b = this;
+    b.disabled = true;
+    startPending = false;
+    jc(SVC + '/run/stop').then(function(r){
+      if (r && r.ok === false) { stopFailed(r.error || 'refused by the service'); return; }
+      var m = r && r.motor;
+      var driven = m ? !motorOff(m) : !motorOff(lastMotor);
+      if (!driven) { location.href = backTo(); return; }       // no drive under control: as before
+      if (m && !m.accepted) { stopFailed(m.reason || 'stop could not be sent'); return; }
+      stopWait = true;
+      setText(b, 'Stopping…');
+      setMotorMsg('Stop sent — waiting for the drive to confirm it has stopped', 'warn');
+    }, function(){ stopFailed('no answer from the counter service'); });
   });
 })();
 </script>

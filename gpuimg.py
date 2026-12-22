@@ -440,11 +440,15 @@ class DevImage:
         return out
 
     # -- into a network ------------------------------------------------------
-    def to_tensor(self, dst_ptr, w, h, scale, shift, cubic=False):
+    def to_tensor(self, dst_ptr, w, h, scale, shift, cubic=False, row_bytes=None, plane_bytes=None):
         """
         Write this 3-channel image as a float32 NCHW (1,3,h,w) tensor at
         device address `dst_ptr`: resized to w x h, each channel value
         v -> v * scale[c] + shift[c], planes in BGR order as PaddleOCR expects.
+
+        `row_bytes` / `plane_bytes` place the image inside a wider tensor: one
+        row of a batch (N,3,H,Wb) whose planes are Wb*H floats apart and whose
+        rows are Wb floats apart; the image fills columns 0..w of each plane.
         """
         if self.c != 3:
             raise ValueError("to_tensor needs a 3-channel image")
@@ -456,10 +460,11 @@ class DevImage:
         n.call("nppiConvert_8u32f_C3R", P(src.ptr), src.step, P(tmp.ptr.value), fstep, src.roi_size)
         n.call("nppiMulC_32f_C3IR", F3(*[float(s) for s in scale]), P(tmp.ptr.value), fstep, src.roi_size)
         n.call("nppiAddC_32f_C3IR", F3(*[float(s) for s in shift]), P(tmp.ptr.value), fstep, src.roi_size)
-        plane = w * h * 4
+        plane = int(plane_bytes) if plane_bytes else w * h * 4
+        rowb = int(row_bytes) if row_bytes else w * 4
         dst = int(dst_ptr)
         n.call("nppiCopy_32f_C3P3R", P(tmp.ptr.value), fstep,
-               P3(P(dst), P(dst + plane), P(dst + 2 * plane)), w * 4, src.roi_size)
+               P3(P(dst), P(dst + plane), P(dst + 2 * plane)), rowb, src.roi_size)
 
     def __repr__(self):
         return "DevImage(%dx%d c=%d)" % (self.w, self.h, self.c)

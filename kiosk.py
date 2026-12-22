@@ -23,6 +23,7 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 
 import gi
 
@@ -59,6 +60,11 @@ ACTIONS = {
 # back. Same outcome, no privileges.
 
 
+def _log(msg, stream=sys.stdout):
+    """kiosk.log has no timestamps of its own; these lines need them to line up with the journal."""
+    print(time.strftime("%Y-%m-%d %H:%M:%S ") + "[kiosk] " + msg, file=stream, flush=True)
+
+
 def run_privileged(argv):
     """
     Run a power action.
@@ -82,6 +88,7 @@ class Kiosk(Gtk.Window):
     def __init__(self, url, windowed=False, hide_cursor=False, zoom=1.0):
         super().__init__(title="ProInspect")
         self.url = url
+        self._reload_pending = False
         self.hide_cursor = hide_cursor
         self.zoom = zoom
         self.connect("destroy", Gtk.main_quit)
@@ -421,18 +428,44 @@ class Kiosk(Gtk.Window):
                     window.set_cursor(Gdk.Cursor.new_for_display(Gdk.Display.get_default(),
                                                                  Gdk.CursorType.BLANK_CURSOR))
 
+    @staticmethod
+    def _superseded(error):
+        """
+        True for the errors WebKit reports when a load is replaced by a newer
+        one - a second tap before the first page committed, or a page that
+        navigates while still loading. The newer load is already under way, so
+        this is not a failure and must not send the operator back home.
+        """
+        return (error.matches(WebKit2.network_error_quark(), WebKit2.NetworkError.CANCELLED)
+                or error.matches(WebKit2.policy_error_quark(),
+                                 WebKit2.PolicyError.FRAME_LOAD_INTERRUPTED_BY_POLICY_CHANGE))
+
     def _on_load_failed(self, _webview, _event, failing_uri, error):
-        print(f"[kiosk] load failed: {failing_uri}: {error.message}", file=sys.stderr)
+        if self._superseded(error):
+            _log(f"load superseded (ignored): {failing_uri}: {error.message}")
+            return True
+        _log(f"load failed: {failing_uri}: {error.message}", sys.stderr)
         self._schedule_reload()
         return True  # suppress WebKit's own error page
 
     def _on_crash(self, _webview, reason):
-        print(f"[kiosk] web process terminated: {reason}", file=sys.stderr)
+        _log(f"web process terminated: {reason}", sys.stderr)
         self._schedule_reload()
 
     def _schedule_reload(self):
-        GLib.timeout_add_seconds(RELOAD_DELAY_SECONDS,
-                                 lambda: (self.webview.load_uri(self.url), False)[1])
+        # One pending reload at most: a burst of failures must not stack timers.
+        # It goes to the start URL, never the failing one - reloading
+        # run.html?...&start=1 would ask for the conveyor again.
+        if self._reload_pending:
+            return
+        self._reload_pending = True
+
+        def reload():
+            self._reload_pending = False
+            _log(f"reloading {self.url}")
+            self.webview.load_uri(self.url)
+            return False
+        GLib.timeout_add_seconds(RELOAD_DELAY_SECONDS, reload)
 
     def _on_key(self, _widget, event):
         """Ctrl+Shift+Q is the deliberate service exit. Nothing else quits."""

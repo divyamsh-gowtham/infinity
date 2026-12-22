@@ -27,6 +27,22 @@
   --sh-2:0 2px 4px rgba(13,25,34,.05), 0 10px 26px rgba(13,25,34,.07);
   --sh-3:0 3px 6px rgba(13,25,34,.07), 0 20px 46px rgba(13,25,34,.13);
 }
+/* Pharma mode: the same tokens in green. Food keeps the blue above.
+   PASS/FAIL colours (--ok/--fail) are deliberately unchanged in both modes. */
+:root{--brand-soft:#E4EFF6;--mode-food:#28465A;--mode-pharma:#16604C}
+html[data-mode="pharma"]{
+  --brand:#16604C;
+  --brand-lo:#1F7D63;
+  --brand-hi:#0B3A2E;
+  --live:#2A9A78;
+  --brand-soft:#E0F1E9;
+  --ground:#E4EEE8;
+  --line:#D2E0D8;
+  --line-soft:#E6F0EA;
+}
+html[data-mode="pharma"] body::before{
+  background-image:radial-gradient(circle at 1px 1px, rgba(22,96,76,.06) 1px, transparent 0);
+}
 *{box-sizing:border-box;margin:0;padding:0}
 html,body{height:100%;overflow:hidden}
 body{
@@ -56,6 +72,31 @@ html.nocursor, html.nocursor *{cursor:none!important}
   backdrop-filter:saturate(1.6) blur(14px);
   border-bottom:1px solid var(--line);
 }
+/* the mode's colour as a band along the top edge of every screen */
+.topbar{box-shadow:inset 0 4px 0 var(--brand)}
+
+/* ---------- Food | Pharma switch ---------- */
+.modesw{
+  display:inline-flex;gap:4px;padding:4px;border-radius:13px;flex:0 0 auto;
+  background:var(--ground);border:1px solid var(--line);
+}
+.modesw button{
+  display:inline-flex;align-items:center;gap:8px;height:40px;padding:0 18px;border:0;border-radius:10px;
+  background:transparent;color:var(--ink-dim);cursor:pointer;transition:background .15s ease,color .15s ease;
+  font-family:var(--mono);font-size:11.5px;font-weight:600;letter-spacing:.15em;text-transform:uppercase;
+}
+.modesw button svg{width:17px;height:17px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.modesw button:not(.on):hover{background:var(--card);color:var(--ink-2)}
+.modesw button.on[data-m="food"]{background:var(--mode-food);color:#fff}
+.modesw button.on[data-m="pharma"]{background:var(--mode-pharma);color:#fff}
+.modesw.going{opacity:.6;pointer-events:none}
+.toast{
+  position:fixed;left:50%;bottom:64px;z-index:80;transform:translateX(-50%);display:none;
+  padding:13px 20px;border-radius:12px;background:var(--ink);color:#fff;font-size:14px;font-weight:500;
+  box-shadow:var(--sh-3);
+}
+.toast.on{display:block}
+
 .brand{display:flex;align-items:center;gap:10px}
 .brand .logo{height:34px;width:auto;display:none}
 .brand .logo.ready{display:block}
@@ -230,3 +271,71 @@ html.nocursor, html.nocursor *{cursor:none!important}
 @media (prefers-reduced-motion:reduce){
   *{animation:none!important;transition:none!important}
 }
+
+/* =====================================================================
+   Pharma application: GMP-grade shell.
+   Solid surfaces only (no texture, gradients, glow or entry animation),
+   tighter corners, colour reserved for identity and for abnormal states.
+   Everything here is scoped to html[data-mode="pharma"]: food is untouched.
+   ===================================================================== */
+html[data-mode="pharma"]{
+  --r:10px;
+  --ground:#ECEFEE;
+  --line:#C9D4CF;
+  --line-soft:#E0E7E3;
+  --head:#0E4A39;
+}
+html[data-mode="pharma"] body{background:var(--ground)}
+html[data-mode="pharma"] body::before{display:none}
+html[data-mode="pharma"] *{animation:none!important}
+
+/* header: solid green, white type */
+html[data-mode="pharma"] .topbar{
+  background:var(--head);border-bottom:0;box-shadow:none;color:#fff;
+  -webkit-backdrop-filter:none;backdrop-filter:none;
+}
+html[data-mode="pharma"] .topbar .station .t{color:#fff}
+html[data-mode="pharma"] .topbar .station .s{color:rgba(255,255,255,.62)}
+html[data-mode="pharma"] .topbar .wm{color:#fff}
+html[data-mode="pharma"] .topbar .wm span{color:#86D9B6}
+html[data-mode="pharma"] .topbar .rule{background:rgba(255,255,255,.18)}
+html[data-mode="pharma"] .topbar .clock .hm{color:#fff}
+html[data-mode="pharma"] .topbar .clock .dt{color:rgba(255,255,255,.6)}
+html[data-mode="pharma"] .topbar .logo{background:#fff;border-radius:8px;padding:3px}
+html[data-mode="pharma"] .topbar .iconbtn,
+html[data-mode="pharma"] .topbar .backbtn{
+  background:rgba(255,255,255,.08);border-color:rgba(255,255,255,.28);color:#fff;box-shadow:none;
+}
+html[data-mode="pharma"] .topbar .iconbtn:hover,
+html[data-mode="pharma"] .topbar .backbtn:hover{background:rgba(255,255,255,.16);border-color:rgba(255,255,255,.45)}
+html[data-mode="pharma"] .topbar .iconbtn.pwr:hover{color:#FFB4AB}
+html[data-mode="pharma"] .modesw{background:rgba(0,0,0,.2);border-color:rgba(255,255,255,.16)}
+html[data-mode="pharma"] .modesw button{color:rgba(255,255,255,.72)}
+html[data-mode="pharma"] .modesw button:not(.on):hover{background:rgba(255,255,255,.1);color:#fff}
+html[data-mode="pharma"] .modesw button.on[data-m="pharma"]{background:#fff;color:var(--head)}
+
+html[data-mode="pharma"] .botbar{background:#fff;-webkit-backdrop-filter:none;backdrop-filter:none}
+
+/* compliance strip: the GMP context, always on screen */
+.gxp{
+  position:relative;z-index:2;flex:0 0 auto;display:flex;align-items:stretch;
+  background:#fff;border-bottom:1px solid var(--line);
+}
+.gxp .c{
+  display:flex;flex-direction:column;justify-content:center;gap:3px;
+  padding:9px 22px;border-right:1px solid var(--line-soft);min-width:0;
+}
+.gxp .c.grow{flex:1;border-right:0}
+.gxp .k{font-family:var(--mono);font-size:9px;font-weight:500;letter-spacing:.17em;text-transform:uppercase;color:var(--ink-dim)}
+.gxp .v{display:flex;align-items:center;gap:8px;font-size:13.5px;font-weight:600;color:var(--ink);white-space:nowrap;font-variant-numeric:tabular-nums}
+.gxp .v .m{font-family:var(--mono);font-size:12.5px}
+.gxp .av{width:24px;height:24px;border-radius:50%;display:grid;place-items:center;
+  background:var(--brand-soft);color:var(--brand);font-size:10.5px;font-weight:700}
+.gxp .tag{font-family:var(--mono);font-size:9px;font-weight:600;letter-spacing:.12em;text-transform:uppercase;
+  padding:3px 7px;border-radius:4px;background:var(--ok-soft);color:var(--ok)}
+.gxp .tag.warn{background:var(--warn-soft);color:var(--warn)}
+.gxp .tag.bad{background:var(--fail-soft);color:var(--fail)}
+.gxp .tag.off{background:var(--ground);color:var(--ink-dim)}
+.gxp .dot{width:8px;height:8px;border-radius:50%;background:var(--ok);flex:0 0 auto}
+.gxp .dot.warn{background:var(--warn)}
+.gxp .dot.bad{background:var(--fail)}

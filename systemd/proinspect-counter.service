@@ -9,6 +9,8 @@ User=jark
 Group=jark
 WorkingDirectory=/home/jark/proinspect
 Environment=PYTHONUNBUFFERED=1
+# Hikrobot MV-CS050-10UC native size (USB webcam default is 2592x1944)
+Environment=PROINSPECT_CAM=2448x2048
 ExecStart=/usr/bin/python3 /home/jark/proinspect/counter_service.py
 Restart=always
 RestartSec=3
