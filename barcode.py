@@ -37,6 +37,8 @@ _TURNS = {90: cv2.ROTATE_90_CLOCKWISE, 180: cv2.ROTATE_180,
           270: cv2.ROTATE_90_COUNTERCLOCKWISE}
 BUDGET_MS = 1200                       # most a hard pack may cost the reader
 CLEAN_TRIES = 6                        # a lone read this early is a clean read
+STRIP_SCALES = (1.0, 2.0)              # straightened strip sizes tried, in this order (1x first: a 2x
+                                       # upscale of a glare-hit code fails all its decodes before 1x gets a go)
 
 
 def available():
@@ -164,7 +166,7 @@ def read_ean13(img, expect="", budget_ms=BUDGET_MS):
     for quad in quads:
         done = False
         for grow in ((1.0, 1.0), (1.8, 1.3)):
-            for scale in (2.0, 1.0):
+            for scale in STRIP_SCALES:
                 if _read_strip(_straighten(norm, quad, scale, grow), expect, deadline, votes, tries):
                     done = True
                     break

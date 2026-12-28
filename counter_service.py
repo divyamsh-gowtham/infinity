@@ -31,6 +31,7 @@ Only the one frame chosen per pack is decoded at full size, for the reader.
 
 import atexit
 import collections
+import concurrent.futures
 import json
 import math
 import os
@@ -1749,6 +1750,7 @@ class Reader(threading.Thread):
         self.q = collections.deque()
         self.q_cond = threading.Condition()
         self.dropped = 0             # extra looks discarded because the reader was behind
+        self._bc_pool = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="barcode")
         self.busy = False            # a look is being read right now
         self.work_lock = threading.Lock()   # held while a look is read; close() waits on it
         self.lock = threading.Lock()
@@ -1915,6 +1917,67 @@ class Reader(threading.Thread):
         self._look_lines.extend(r.get("all_lines") or [])
         return r
 
+    def _start_barcode(self, dev, frame, job, box, W, H, run):
+        """
+        Begin the EAN-13 search for this pack on worker threads, so it runs while
+        the OCR passes run instead of after them. The pack area (with a margin)
+        when it is a fraction of the frame; for a pack bigger than the view (the
+        box is nearly the whole frame) overlapping tiles of it, because a 5 MP
+        whole-frame search misses a small code that a crop of the label reads.
+        The whole frame is also searched, as the last resort. Returns the
+        futures, or [] when there is nothing to search for.
+        """
+        if not barcode.available():
+            return []
+        with self.lock:
+            if self.seen["n"] == job["n"] and self.seen.get("bc"):
+                return []                       # already read on an earlier look of this pack
+        exp_ean = catalogue_ean(run.get("product", ""), run.get("recipe", ""))
+        px, py, pw, ph = box
+        crops = []
+        try:
+            if pw * ph < 0.8 * W * H:
+                mx, my = int(0.35 * pw), int(0.35 * ph)
+                crops.append((self._crop(dev, frame, max(0, px - mx), max(0, py - my),
+                                         min(W, px + pw + mx), min(H, py + ph + my)), BARCODE_PACK_BUDGET_MS))
+            else:
+                for fx0, fy0, fx1, fy1 in ((0.38, 0.38, 1.0, 1.0), (0.0, 0.38, 0.62, 1.0),
+                                           (0.38, 0.0, 1.0, 0.62), (0.0, 0.0, 0.62, 0.62)):
+                    crops.append((self._crop(dev, frame, px + int(fx0 * pw), py + int(fy0 * ph),
+                                             min(W, px + int(fx1 * pw)), min(H, py + int(fy1 * ph))),
+                                  BARCODE_PACK_BUDGET_MS))
+            crops.append((self._crop(dev, frame, 0, 0, W, H), BARCODE_FRAME_BUDGET_MS))
+        except Exception as exc:
+            print("[reader] barcode crop failed: %s" % exc, flush=True)
+            return []
+        t0 = time.time()
+
+        def one(img, budget):
+            r = barcode.read_ean13(img, expect=exp_ean, budget_ms=budget)
+            r["t0"] = t0
+            return r
+        return [self._bc_pool.submit(one, img, b) for img, b in crops]
+
+    @staticmethod
+    def _collect_barcode(futs, wait_s):
+        """The first valid barcode any search found, else an empty result."""
+        t0 = time.time()
+        pending = set(futs)
+        while pending and time.time() - t0 < wait_s:
+            done = {f for f in pending if f.done()}
+            for f in done:
+                pending.discard(f)
+                try:
+                    r = f.result()
+                except Exception as exc:
+                    print("[reader] barcode read failed: %s" % exc, flush=True)
+                    continue
+                if r.get("text"):
+                    r["ms"] = int((time.time() - r.get("t0", t0)) * 1000)
+                    return r
+            time.sleep(0.003)
+        return {"text": "", "rotate": 0, "ms": int((time.time() - t0) * 1000)}
+
     def _fields_complete(self, run, n):
         """True when every label field of the running recipe is already read in this look."""
         b = next((x for x in self.batches if x["id"] == run.get("recipe")), None)
@@ -1952,6 +2015,7 @@ class Reader(threading.Thread):
                               "size": (W, H)}
         if self.count_spec:
             return self._process_count(job, dev if dev is not None else frame, (px, py, pw, ph), run)
+        bc_futs = self._start_barcode(dev, frame, job, (px, py, pw, ph), W, H, run)
         r = None
         win_r = None
         if self.gpu is not None and dev is not None:
@@ -2098,23 +2162,8 @@ class Reader(threading.Thread):
             bc_known = self.seen.get("bc", "") if self.seen["n"] == job["n"] else ""
         bc = {"text": bc_known, "rotate": 0, "ms": 0}
         exp_ean = catalogue_ean(run.get("product", ""), run.get("recipe", ""))
-        if not bc_known and barcode.available():
-            try:
-                # The pack first, with a generous margin: a 5 MP whole-frame
-                # search cost up to ~0.9 s. The whole frame is still the
-                # fallback (the tracked box has missed the label before), on a
-                # short budget so a pack with no barcode is not slow to fail.
-                mx, my = int(0.35 * pw), int(0.35 * ph)
-                bx0, by0 = max(0, px - mx), max(0, py - my)
-                bx1, by1 = min(W, px + pw + mx), min(H, py + ph + my)
-                if (bx1 - bx0) * (by1 - by0) < 0.8 * W * H:
-                    bc = barcode.read_ean13(self._crop(dev, frame, bx0, by0, bx1, by1),
-                                            expect=exp_ean, budget_ms=BARCODE_PACK_BUDGET_MS)
-                if not bc["text"]:
-                    bc = barcode.read_ean13(self._crop(dev, frame, 0, 0, W, H), expect=exp_ean,
-                                            budget_ms=BARCODE_FRAME_BUDGET_MS)
-            except Exception as exc:
-                print("[reader] barcode read failed: %s" % exc, flush=True)
+        if bc_futs:
+            bc = self._collect_barcode(bc_futs, (BARCODE_PACK_BUDGET_MS + BARCODE_FRAME_BUDGET_MS + 300) / 1000.0)
         result["barcode"] = {"text": bc["text"], "format": "EAN-13" if bc["text"] else "",
                              "ms": bc["ms"]}
 
