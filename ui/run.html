@@ -105,9 +105,34 @@
   .ocr .lab .sp{flex:1}
   .ocr .pill.big{font-size:9.5px;padding:4px 8px;overflow:hidden;text-overflow:ellipsis;max-width:70%}
   .ocr .thumb{
-    display:block;width:100%;height:56px;object-fit:contain;background:#0F1E29;
-    border-radius:8px;border:1px solid var(--line);
+    display:block;width:100%;height:clamp(230px,38vh,420px);object-fit:contain;background:#0F1E29;
+    border-radius:8px;border:1px solid var(--line);cursor:zoom-in;
   }
+  /* picture + verdict + count stay put; everything under them scrolls; the
+     Reset / Stop buttons stay reachable at the bottom */
+  .details{flex:1 1 auto;min-height:0;overflow-y:auto;overflow-x:hidden;-webkit-overflow-scrolling:touch;
+           overscroll-behavior:contain;scrollbar-width:thin}
+  .details::-webkit-scrollbar{width:8px}
+  .details::-webkit-scrollbar-thumb{background:var(--line);border-radius:4px}
+  .details .rlog{flex:none;max-height:none;overflow:visible}
+  .ocr.imgbox{flex:0 0 auto}
+  .ocr.imgbox .lab{margin-bottom:5px}
+  .details .ocr .read{font-size:13px}
+  .details .checks{font-size:12px}
+  .details .checks .row{padding:4px 0}
+  .chips{display:inline-flex;gap:4px}
+  .chip{font-family:var(--mono);font-size:9px;letter-spacing:.12em;text-transform:uppercase;padding:5px 10px;
+        border-radius:6px;border:1px solid var(--line);background:var(--ground);color:var(--ink-dim);cursor:pointer}
+  .chip.on{background:var(--brand);border-color:var(--brand);color:#fff}
+  .acts{flex:0 0 auto}
+  .ocr .zoomhint{font-family:var(--mono);font-size:9px;letter-spacing:.12em;color:var(--ink-dim);text-align:right;margin-top:3px}
+  .ocr .thumb.none + .zoomhint{display:none}
+  /* tap the pack picture: the whole captured frame, full screen */
+  #zoom{position:fixed;inset:0;z-index:50;display:none;background:rgba(8,16,22,.94);
+        align-items:center;justify-content:center;cursor:zoom-out}
+  #zoom.on{display:flex}
+  #zoom img{max-width:96vw;max-height:92vh;object-fit:contain;border-radius:8px;border:1px solid #2c4252}
+  #zoom span{position:absolute;top:14px;right:22px;font-family:var(--mono);font-size:12px;letter-spacing:.14em;color:#CFE6F2}
   .ocr .thumb.none{display:none}
   /* The code as read, laid out like the printer lays it down. */
   .ocr .read{
@@ -118,6 +143,18 @@
   .ocr .read.ok{background:#0E2A1C;color:#BFEBD3}
   .ocr .read.bad{background:#2E1512;color:#F5C9C4}
   .ocr .read.wait{color:#6F8698}
+  /* The two inspections, line by line: barcode, then each label detail. */
+  .ocr .checks{margin-top:6px;font-family:var(--mono);font-size:11px;line-height:1.35}
+  .ocr .checks .row{display:flex;gap:6px;align-items:baseline;padding:2px 0;border-top:1px solid var(--line-soft)}
+  .ocr .checks .row:first-child{border-top:0}
+  .ocr .checks .k{flex:0 0 38%;color:var(--ink-dim);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .ocr .checks .v{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .ocr .checks .m{flex:0 0 auto;font-weight:700}
+  .ocr .checks .ok .m{color:#137A4E}
+  .ocr .checks .wrong .m,.ocr .checks .missing .m{color:#AE2A1F}
+  .ocr .checks .wrong .v,.ocr .checks .missing .v{color:#AE2A1F}
+  .ocr .checks .unread .m{color:#B7791F}
+  .ocr .checks .unread .v{color:#8A6D3B}
   /* Whole-screen verdict: the ground and every card go green or red. */
   body.pass{background:#1F8A5A}
   body.fail{background:#B7382C}
@@ -235,12 +272,25 @@
       <div class="n" id="count">0</div>
       <div class="s" id="countSub">&nbsp;</div>
     </div>
-    <div class="ocr">
-      <div class="lab"><span>Batch code &middot; OCR</span><span class="sp"></span><span class="pill big" id="ocrPill">waiting</span></div>
+    <div class="ocr imgbox">
+      <div class="lab"><span>Inspected pack</span><span class="sp"></span><span class="pill big" id="ocrPill">waiting</span></div>
       <img class="thumb none" id="ocrThumb" alt="">
+      <div class="zoomhint">TAP PICTURE TO ENLARGE</div>
+    </div>
+    <div class="details" id="details">
+    <div class="ocr">
+      <div class="lab"><span>Batch code &middot; OCR</span></div>
       <div class="read wait" id="ocrText">Pass a product to read its code</div>
       <div class="exp"><dt>Expected</dt><dd id="ocrExp">&mdash;</dd></div>
       <div class="meta" id="ocrMeta"></div>
+      <div class="lab" style="margin-top:8px"><span>Label details</span><span class="sp"></span>
+        <span class="chips"><button type="button" class="chip on" id="fltAll">All</button><button type="button" class="chip" id="fltBad">Issues</button></span></div>
+      <div class="checks" id="ocrChecks"></div>
+    </div>
+    <div class="ocr bc" id="bcBox" style="display:none">
+      <div class="lab"><span>Barcode &middot; EAN-13</span><span class="sp"></span><span class="pill big" id="bcPill">&mdash;</span></div>
+      <div class="read" id="bcRead">&mdash;</div>
+      <div class="exp"><dt>Expected</dt><dd id="bcExp">&mdash;</dd></div>
     </div>
     <div class="rlog" id="ocrLog"><div class="empty">Each pack's read appears here.</div></div>
     <div class="job">
@@ -248,6 +298,7 @@
       <div class="kv" id="elapsed">&mdash;</div>
       <div class="rc" id="jobRec">&mdash;</div>
       <div class="kv" id="rate">&mdash;</div>
+    </div>
     </div>
     <div class="mmsg" id="motorMsg"></div>
     <div class="acts">
@@ -275,6 +326,16 @@
   // The service that served this page (the Jetson, also when shown on the HMI Pi);
   // 127.0.0.1 only for the old file:// kiosk.
   var SVC = /^https?:$/.test(location.protocol) ? location.origin : 'http://127.0.0.1:8080';
+  // Tap the pack picture: the whole captured frame, levels adjusted, full screen.
+  var zoomEl = $('zoom'), zoomImg = $('zoomImg'), thumbEl = $('ocrThumb');
+  if (zoomEl && thumbEl) {
+    thumbEl.addEventListener('click', function(){
+      if (thumbEl.className.indexOf('none') >= 0) return;
+      zoomImg.src = SVC + '/ocr/view.jpg?t=' + Date.now();
+      zoomEl.className = 'on';
+    });
+    zoomEl.addEventListener('click', function(){ zoomEl.className = ''; zoomImg.removeAttribute('src'); });
+  }
   var POLL_MS = 500;                 // live enough for a count; every DOM write is a repaint
 
   function $(i){ return document.getElementById(i); }
@@ -553,10 +614,23 @@
       var pill = $('ocrPill'), txt = $('ocrText'), th = $('ocrThumb'), meta = $('ocrMeta');
       if (o.state === 'reading') {
         pill.textContent = 'reading #' + o.n + '…'; pill.className = 'pill big warn';
-        if (o.n !== ocrShownN) { txt.textContent = 'Reading pack #' + o.n + '…'; txt.className = 'read wait'; meta.textContent = ''; }
+        if (o.n !== ocrShownN) { txt.textContent = 'Reading pack #' + o.n + '…'; txt.className = 'read wait'; meta.textContent = ''; renderChecks(null); }
       } else if (o.state === 'done') {
         var m = o.match || {}, has = !!(o.text && o.text.trim()), v = o.verdict || {};
-        if (v.state === 'pass') {
+        if (v.headline) {
+          var good = v.state === 'pass';
+          pill.textContent = (good ? 'pass' : 'fail') + (v.headline && !good ? ' · ' + v.headline.toLowerCase() : '');
+          pill.className = 'pill big ' + (good ? 'ok' : 'bad'); txt.className = 'read ' + (good ? 'ok' : 'bad');
+          txt.textContent = good ? (v.text || o.text) : (has ? o.text : (o.error || 'No code found on the pack'));
+          document.body.className = good ? 'pass' : 'fail'; $('verdict').firstChild.nodeValue = good ? 'PASS' : 'FAIL';
+          setText($('verdictSub'), v.headline);
+        } else if (v.state === 'fail' && v.barcode_fail) {
+          var bcx = o.barcode || {};
+          pill.textContent = 'fail · barcode'; pill.className = 'pill big bad'; txt.className = 'read bad';
+          txt.textContent = v.barcode_fail === 'wrong' ? 'Barcode ' + bcx.text + '\nexpected ' + bcx.expected : 'No barcode read\nexpected ' + bcx.expected;
+          document.body.className = 'fail'; $('verdict').firstChild.nodeValue = 'FAIL';
+          setText($('verdictSub'), v.barcode_fail === 'wrong' ? 'WRONG BARCODE · ' + bcx.text : 'NO BARCODE READ');
+        } else if (v.state === 'pass') {
           pill.textContent = 'pass · ' + v.batch; pill.className = 'pill big ok'; txt.className = 'read ok'; txt.textContent = v.text;
           document.body.className = 'pass'; $('verdict').firstChild.nodeValue = 'PASS'; setText($('verdictSub'), v.batch + (v.evidence ? '  ·  ' + v.evidence : ''));
         } else if (v.state === 'fail' && v.batch) {
@@ -575,8 +649,10 @@
         if (o.conf != null) bits.push('conf ' + Math.round(o.conf));
         if (o.ms != null) bits.push(o.ms + ' ms');
         if (o.rotate) bits.push('rot ' + o.rotate + '°');
+        if (o.barcode && o.barcode.text) bits.push('EAN-13 ' + o.barcode.text);
         if (o.at) bits.push(o.at);
         meta.textContent = bits.join('  ·  ');
+        renderChecks(o.checks);
         if (o.n !== ocrShownN) {
           ocrShownN = o.n;
           th.className = 'thumb'; th.src = SVC + '/ocr/last.jpg?n=' + o.n + '&t=' + Date.now();
@@ -585,7 +661,7 @@
         document.body.className = '';
         pill.textContent = 'waiting'; pill.className = 'pill big';
         txt.className = 'read wait'; txt.textContent = 'Pass a product to read its code';
-        meta.textContent = ''; th.className = 'thumb none'; ocrShownN = -1;
+        meta.textContent = ''; th.className = 'thumb none'; ocrShownN = -1; renderChecks(null);
       }
     }
     var lk = log.map(function(e){ return e.n + ':' + e.text + ':' + e.ok; }).join('|');
@@ -596,6 +672,43 @@
         return '<div class="row"><span class="n">#' + e.n + '</span><span class="t">' + esc(e.text || '—') + '</span>' + v + '</div>';
       }).join('') : '<div class="empty">Each pack\'s read appears here.</div>';
     }
+  }
+
+  // Label details together in one list; the barcode in its own card.
+  var onlyIssues = false, lastChecks = null;
+  function setFilter(bad){
+    onlyIssues = bad;
+    $('fltAll').className = 'chip' + (bad ? '' : ' on');
+    $('fltBad').className = 'chip' + (bad ? ' on' : '');
+    renderChecks(lastChecks);
+  }
+  $('fltAll').addEventListener('click', function(){ setFilter(false); });
+  $('fltBad').addEventListener('click', function(){ setFilter(true); });
+  function renderChecks(c){
+    lastChecks = c;
+    var box = $('ocrChecks'), bb = $('bcBox'); if (!box) return;
+    var mark = {ok:'\u2713', wrong:'\u2717', unread:'?'};
+    var fields = (c && c.details ? (c.details.fields || []) : []).slice();
+    // problems first; "Issues" hides what already matched
+    fields.sort(function(a, b){ return (a.state === 'ok' ? 1 : 0) - (b.state === 'ok' ? 1 : 0); });
+    if (onlyIssues) fields = fields.filter(function(f){ return f.state !== 'ok'; });
+    var none = onlyIssues && c && c.details && !fields.length;
+    box.innerHTML = none ? '<div class="row ok"><span class="v">No issues \u2014 every detail matched</span></div>' : fields.map(function(f){
+      var val = f.state === 'ok' ? f.expected :
+                f.state === 'wrong' ? f.read + '  (expected ' + f.expected + ')' : 'not read  (' + f.expected + ')';
+      return '<div class="row ' + f.state + '"><span class="k">' + esc(f.label) + '</span><span class="v">' + esc(val) +
+             '</span><span class="m">' + (mark[f.state] || '?') + '</span></div>';
+    }).join('');
+    var b = c && c.barcode;
+    if (!b || !b.state || b.state === 'none') { bb.style.display = 'none'; return; }
+    bb.style.display = '';
+    var bad = b.state !== 'ok';
+    var pill = $('bcPill'), rd = $('bcRead');
+    pill.textContent = b.state === 'ok' ? 'match' : b.state === 'wrong' ? 'wrong barcode' : 'not read';
+    pill.className = 'pill big ' + (bad ? 'bad' : 'ok');
+    rd.className = 'read ' + (bad ? 'bad' : 'ok');
+    rd.textContent = b.read || 'No barcode read';
+    $('bcExp').textContent = b.expected || '\u2014';
   }
 
   (function poll(){
@@ -641,5 +754,6 @@
   });
 })();
 </script>
+<div id="zoom"><span>TAP TO CLOSE</span><img id="zoomImg" alt=""></div>
 </body>
 </html>

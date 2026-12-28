@@ -49,6 +49,7 @@ import numpy as np
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import ocr
+import barcode
 import count as piece_count
 try:
     import motor_control
@@ -256,6 +257,9 @@ class ProximitySensor:
 LEARN_FRAMES = 15                  # ~half a second of clear belt
 BLOB_MIN_AREA = 0.004              # of the frame, before a moving region is boxed
 BLOB_LEVELS = 25                   # grey levels a pixel must differ to count
+BLOB_UNION_FRACTION = 0.10         # a changed region this big (vs the largest) is part of the pack
+EDGE_BAND = 0.03                   # border strip (fraction of the frame) that must stay clear of the pack
+EDGE_FILL = 0.05                   # share of a strip that may change before the pack counts as cut off
 SHIFT_CLAMP = 40.0                 # max global brightness drift compensated
 
 # Reading: fire as soon as the pack has been wholly in view for this many
@@ -270,7 +274,13 @@ GPU_ATTEMPTS = 6
 # is already read both ways up (no 180-degree classifier engine), so 270 is the
 # 90 pass turned over; PROINSPECT_READ_ROTATIONS=0,90 drops it (see bench/).
 READ_ROTATIONS = tuple(int(x) for x in os.environ.get("PROINSPECT_READ_ROTATIONS", "0,90,270").split(",") if x.strip())
-GPU_ATTEMPT_GAP = 0.2              # seconds between reads of the same pack
+GPU_ATTEMPT_GAP = 0.1              # seconds between reads of the same pack
+BARCODE_PACK_BUDGET_MS = 1200      # barcode search on the pack box
+BARCODE_FRAME_BUDGET_MS = 400      # then the whole frame, only if the box found none
+# The first read waits until the pack's centre is in this middle band of the
+# view (fraction of the frame), so the label is whole and the pack is steady.
+# A pack that never gets there is still read when the gate clears.
+CENTRE_BAND = (0.30, 0.70)
 # A further look at a pack is only queued while the reader has nothing
 # waiting: a look that would sit behind other looks reads a stale frame late,
 # and delays the next pack's first result. The first look of every pack and
@@ -278,7 +288,26 @@ GPU_ATTEMPT_GAP = 0.2              # seconds between reads of the same pack
 READER_QUEUE = 4                   # looks waiting at most; the reader never holds more
 SHARP_FRACTION = 0.8               # a look is only worth firing on a frame near the sharpest seen
 PACK_PAD = 0.05                    # grow the pack box before locating print
+DISPLAY_GAMMA = 0.8                # <1 lifts the shadows of the pack picture shown on screen
 LEGIBLE_CONF = 35.0                # below this and not code-shaped: nothing legible
+
+
+def enhance_for_display(img, max_w=0):
+    """
+    The pack picture as the operator should see it: levels stretched so a dark
+    exposure shows its whole range, plus a little gamma lift. Display only; the
+    reader always works on the original frame.
+    """
+    if img is None or img.size == 0:
+        return img
+    if max_w and img.shape[1] > max_w:
+        img = cv2.resize(img, (max_w, int(img.shape[0] * max_w / img.shape[1])), interpolation=cv2.INTER_AREA)
+    g = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
+    lo, hi = np.percentile(g[::3, ::3], (1.0, 99.7))
+    hi = max(hi, lo + 40.0)                         # never blow up a flat, empty frame
+    x = np.arange(256, dtype=np.float32)
+    lut = np.clip((x - lo) / (hi - lo), 0.0, 1.0) ** DISPLAY_GAMMA * 255.0
+    return cv2.LUT(img, lut.astype(np.uint8))
 
 
 # ------------------------------------------------------------------ discovery
@@ -407,6 +436,8 @@ class ProductCounter:
         self.track = None            # normalised bbox of the moving region
         self.frames = 0
         self.count_seq = 0           # how many packs this counter has seen
+        self.events = collections.deque(maxlen=200)   # per-pack enter/exit frame numbers, for belt timing
+        self._ev = None
         self.on_count = None         # callback(now)
         self.last_work_shape = None
 
@@ -500,6 +531,14 @@ class ProductCounter:
             x0, y0, x1, y1 = self._gate_px(work.shape)
             outside = np.ones(work.shape, bool)
             outside[y0:y1, x0:x1] = False
+            if not outside.any():
+                # The gate fills the frame, so there is no "outside" to meter
+                # the lighting drift on (flicker, light-level changes) and it
+                # read as a product on an empty belt. Use the frame's edge ring.
+                hh, ww = work.shape[:2]
+                m = max(2, int(0.06 * min(hh, ww)))
+                outside[:m, :] = True; outside[-m:, :] = True
+                outside[:, :m] = True; outside[:, -m:] = True
             # Brightness drift is a whole-frame quantity: the median of every
             # 4th pixel each way agrees with the full median to 0.03 grey
             # levels (measured) and costs an eighth of the time, every frame.
@@ -527,6 +566,8 @@ class ProductCounter:
                     self.armed = False
                     self.count_seq += 1
                     counted = True
+                    self._ev = {"seq": self.count_seq, "enter_frame": self.frames - self.above + 1,
+                                "enter_t": now, "path": []}
             else:
                 self.above = 0
                 if score < self.leave:
@@ -534,10 +575,18 @@ class ProductCounter:
                     if self.below >= self.clear:
                         self.in_gate = False
                         self.armed = True
+                        if self._ev is not None:
+                            self._ev["exit_frame"] = self.frames - self.below + 1
+                            self._ev["exit_t"] = now
+                            self.events.append(self._ev)
+                            self._ev = None
                         # Only an unambiguous clear updates the reference:
                         # adapting with a pack in the gate would teach the pack
                         # into the belt and hide the next one.
                         self.ref = (1 - self.adapt) * self.ref + self.adapt * work.astype(np.float32)
+            if self._ev is not None and self.track is not None and len(self._ev["path"]) < 600:
+                t = self.track
+                self._ev["path"].append((self.frames, now, t["x"] + t["w"] / 2.0, t["y"] + t["h"] / 2.0, t["w"], t["h"]))
             cb = self.on_count if counted else None
         if cb:
             cb(now)
@@ -545,18 +594,30 @@ class ProductCounter:
 
     @staticmethod
     def _largest_box(mask):
+        """
+        Box of the product: the union of every sizeable changed region, not just
+        the largest. A pale label on a pale belt leaves the pack in pieces, and
+        the biggest piece alone under-sizes the pack. `edge` says the changed
+        area touches the frame border, i.e. the pack is not wholly in view.
+        """
         h, w = mask.shape
         n, _labels, stats, _cent = cv2.connectedComponentsWithStats(mask, connectivity=8)
         if n <= 1:
             return None
         areas = stats[1:, cv2.CC_STAT_AREA]
-        i = int(np.argmax(areas)) + 1
-        if stats[i, cv2.CC_STAT_AREA] < BLOB_MIN_AREA * w * h:
+        big = float(areas.max())
+        if big < BLOB_MIN_AREA * w * h:
             return None
-        x, y, bw, bh = (int(stats[i, cv2.CC_STAT_LEFT]), int(stats[i, cv2.CC_STAT_TOP]),
-                        int(stats[i, cv2.CC_STAT_WIDTH]), int(stats[i, cv2.CC_STAT_HEIGHT]))
-        return {"x": round(x / w, 4), "y": round(y / h, 4),
-                "w": round(bw / w, 4), "h": round(bh / h, 4)}
+        keep = [i + 1 for i, a in enumerate(areas) if a >= max(BLOB_MIN_AREA * w * h, BLOB_UNION_FRACTION * big)]
+        x0 = min(int(stats[i, cv2.CC_STAT_LEFT]) for i in keep)
+        y0 = min(int(stats[i, cv2.CC_STAT_TOP]) for i in keep)
+        x1 = max(int(stats[i, cv2.CC_STAT_LEFT] + stats[i, cv2.CC_STAT_WIDTH]) for i in keep)
+        y1 = max(int(stats[i, cv2.CC_STAT_TOP] + stats[i, cv2.CC_STAT_HEIGHT]) for i in keep)
+        t = max(2, int(EDGE_BAND * min(h, w)))
+        strips = (mask[:t, :], mask[-t:, :], mask[:, :t], mask[:, -t:])
+        edge = any(int(np.count_nonzero(sx)) >= EDGE_FILL * sx.size for sx in strips)
+        return {"x": round(x0 / w, 4), "y": round(y0 / h, 4),
+                "w": round((x1 - x0) / w, 4), "h": round((y1 - y0) / h, 4), "edge": edge}
 
     def snapshot(self):
         with self.lock:
@@ -1147,6 +1208,23 @@ class AravisCamera(threading.Thread):
                   cam.get_sensor_size().height, fmt, cam.get_frame_rate()), flush=True)
             min_dt = 1.0 / STREAM_FPS - 0.004
             last_pub, tick, count, bad = 0.0, time.time(), 0, 0
+            panel_cv, panel_job, panel_stop = threading.Condition(), [None], [False]
+
+            def panel_worker():
+                while True:
+                    with panel_cv:
+                        while panel_job[0] is None and not panel_stop[0]:
+                            panel_cv.wait(0.5)
+                        if panel_stop[0]:
+                            return
+                        job, panel_job[0] = panel_job[0], None      # newest only
+                    try:
+                        penc = self._panel(*job)
+                        if penc:
+                            self._publish(penc, True, "", self.fps)
+                    except Exception as exc:
+                        print("[counter] panel frame: %s" % exc, flush=True)
+            threading.Thread(target=panel_worker, daemon=True, name="panel").start()
             while not self.stop_flag:
                 buf = stream.timeout_pop_buffer(1000000)
                 if buf is None:
@@ -1175,7 +1253,7 @@ class AravisCamera(threading.Thread):
                     if abs(scale - 1.0) > 0.004:
                         work = cv2.convertScaleAbs(work, alpha=scale)
                 try:
-                    self._ae_step(cam, float(cv2.mean(work)[0]))
+                    self._ae_step(cam, float(np.median(work[::2, ::2])))   # median: glare patches must not set the exposure
                 except Exception as exc:
                     print("[counter] light adaptation: %s" % exc, flush=True)
                 lazy = LazyJpeg(mosaic, fmt, scale)
@@ -1186,13 +1264,21 @@ class AravisCamera(threading.Thread):
                     print("[counter] frame error: %s" % exc, flush=True)
                 if now - last_pub >= min_dt:
                     last_pub = now
-                    penc = self._panel(mosaic, fmt, scale)
-                    if penc:
-                        self._publish(penc, True, "", self.fps)
+                    # the panel image (debayer, resize, encode: ~10 ms) is made
+                    # off this thread so a frame is never held past its 16.7 ms
+                    with panel_cv:
+                        panel_job[0] = (mosaic, fmt, scale)
+                        panel_cv.notify()
                 else:
                     with self.cond:
                         self.stamp = now
         finally:
+            try:
+                with panel_cv:
+                    panel_stop[0] = True
+                    panel_cv.notify()
+            except NameError:
+                pass                              # failed before the loop was set up
             try:
                 cam.stop_acquisition()
             except Exception:
@@ -1486,6 +1572,158 @@ def _sharpness(gray):
     return float(cv2.Laplacian(gray, cv2.CV_64F).var() / (denom * denom))
 
 
+_DATE_RE = re.compile(r"\b\d{1,2}/\d{1,2}/\d{4}\b")
+_BATCH_RE = re.compile(r"\b[A-Z]\d{6}\b")
+_PRICE_RE = re.compile(r"\b\d{2,4}\.\d{2}\b")
+_KINDS = (("date", _DATE_RE), ("batch", _BATCH_RE), ("price", _PRICE_RE))
+
+
+def _kind_of(value):
+    """What sort of value a label keyword is: a date, a batch id, a price, or plain text."""
+    v = value.upper().replace("O", "0")
+    for kind, rx in _KINDS:
+        m = rx.fullmatch(v)
+        if m:
+            return kind
+    return None
+
+
+def _label_of(raw, sample):
+    """The printed label in front of a value ("Date Of Packing"), from the recipe's sample text."""
+    for line in (sample or "").split("\n"):
+        i = line.upper().find(raw.upper())
+        if i >= 0:
+            lab = re.sub(r"(?i)[\s:.\-]*(rs\.?)?[\s:.\-]*$", "", line[:i]).strip()
+            if lab:
+                return lab
+    if re.fullmatch(r"(?i)\d+(\.\d+)?\s?(kg|g|gm|ml|l)", raw.strip()):
+        return "Net weight"
+    return {"date": "Date", "batch": "Batch No", "price": "Price"}.get(_kind_of(raw), "Product")
+
+
+def inspect_details(batch, hits, texts):
+    """
+    Every label detail the recipe lists, checked against everything read off the
+    pack (all looks so far): "ok" when it was read, "wrong" when a different
+    value of the same kind (another date, batch id or price) was read in its
+    place, "unread" when nothing of the kind was read. Returned in catalogue
+    order as {"label", "expected", "read", "state"}.
+    """
+    raws = batch.get("kw_raw") or []
+    expected_by_kind = {}
+    for raw in raws:
+        k = _kind_of(raw)
+        if k:
+            expected_by_kind.setdefault(k, set()).add(raw.upper().replace("O", "0"))
+    seen_tokens = {}
+    for t in texts:
+        up = str(t).upper().replace("O", "0")
+        for kind, rx in _KINDS:
+            for tok in rx.findall(up):
+                seen_tokens.setdefault(kind, collections.Counter())[tok] += 1
+    out = []
+    for raw in raws:
+        sq = ocr.squash(raw)
+        f = {"label": _label_of(raw, batch.get("sample", "")), "expected": raw, "read": "", "state": "unread"}
+        if sq in hits:
+            f["state"], f["read"] = "ok", raw
+        else:
+            kind = _kind_of(raw)
+            others = [tok for tok, _n in (seen_tokens.get(kind) or collections.Counter()).most_common()
+                      if tok not in expected_by_kind.get(kind, set())] if kind else []
+            if others:
+                f["state"], f["read"] = "wrong", others[0]
+        out.append(f)
+    return out
+
+
+def judge(v, dstate, fields, bc_text, exp_ean, batch_name=""):
+    """
+    One verdict from the two inspections, the barcode and the label details.
+    PASS needs every inspection that applies to pass; anything else is FAIL and
+    says which one(s) and why.
+
+        barcode      details      result
+        ok           ok           PASS
+        ok           wrong        FAIL  WRONG DETAILS
+        ok           not read     FAIL  DETAILS NOT READ
+        wrong        ok           FAIL  WRONG BARCODE
+        wrong        wrong        FAIL  WRONG BARCODE . WRONG DETAILS
+        wrong        not read     FAIL  WRONG BARCODE . DETAILS NOT READ
+        none read    ok           FAIL  NO BARCODE READ
+        none read    wrong/unread FAIL  both reasons
+        (no EAN set) ok           PASS  (details only)
+        (no EAN set) wrong/unread FAIL
+        ok           (none taught) PASS (barcode only)
+    """
+    bstate = "none"
+    if exp_ean:
+        bstate = "ok" if bc_text == exp_ean else ("wrong" if bc_text else "missing")
+    if dstate == "none" and bstate == "none":
+        return v, {"barcode": {"state": bstate}, "details": {"state": dstate, "fields": fields}}
+    reasons, why = [], []
+    if bstate == "wrong":
+        reasons.append("WRONG BARCODE")
+        why.append("barcode %s, expected %s" % (bc_text, exp_ean))
+    elif bstate == "missing":
+        reasons.append("NO BARCODE READ")
+        why.append("no barcode read, expected %s" % exp_ean)
+    if dstate == "wrong":
+        reasons.append("WRONG DETAILS")
+    elif dstate == "incomplete":
+        reasons.append("DETAILS NOT READ")
+    for f in fields:
+        if f["state"] == "wrong":
+            why.append("%s read %s, expected %s" % (f["label"], f["read"], f["expected"]))
+        elif f["state"] == "unread" and dstate != "ok":
+            why.append("%s not read" % f["label"])
+    ok = not reasons
+    out = {"state": "pass" if ok else "fail",
+           "batch": batch_name if (ok or dstate in ("ok", "wrong")) else "",
+           "id": v.get("id", ""), "text": v.get("text") or exp_ean,
+           "evidence": "; ".join(why) if why else ("barcode " + exp_ean if exp_ean else v.get("evidence", "")),
+           "headline": (" \u00b7 ".join(reasons) if reasons else
+                        " \u00b7 ".join(x for x in ("BARCODE OK" if bstate == "ok" else "",
+                                                    "DETAILS OK" if dstate == "ok" else "") if x)),
+           "barcode_state": bstate, "details_state": dstate}
+    if bstate in ("wrong", "missing"):
+        out["barcode_fail"] = "wrong" if bstate == "wrong" else "missing"
+    return out, {"barcode": {"state": bstate, "read": bc_text, "expected": exp_ean},
+                 "details": {"state": dstate, "fields": fields}}
+
+
+def catalogue_ean(product, recipe):
+    """
+    The EAN-13 this product must carry, from the catalogue: a recipe's "ean"
+    overrides the product's. "" when none is set or it is not a valid EAN-13
+    (a typo in the catalogue must not silently fail every pack, so it is
+    reported once in the log and the check is skipped).
+    """
+    try:
+        cat = json.loads(CATALOGUE.read_text())
+    except (OSError, ValueError):
+        return ""
+    for p in cat.get("products", []):
+        if p.get("id") != product:
+            continue
+        ean = str(p.get("ean", "") or "")
+        for r in p.get("recipes", []):
+            if r.get("id") == recipe and r.get("ean"):
+                ean = str(r["ean"])
+        ean = re.sub(r"[\s-]", "", ean)
+        if ean and not barcode.check_digit_ok(ean):
+            if ean not in _BAD_EAN_LOGGED:
+                _BAD_EAN_LOGGED.add(ean)
+                print("[reader] catalogue EAN %r for %s is not a valid EAN-13: barcode check skipped"
+                      % (ean, product), flush=True)
+            return ""
+        return ean
+    return ""
+
+
+_BAD_EAN_LOGGED = set()
+
+
 class Reader(threading.Thread):
     """
     Reads the code on each counted pack, off the capture thread.
@@ -1534,6 +1772,9 @@ class Reader(threading.Thread):
             self.log.clear()
             self.thumbs.clear()
             self.frame_jpg = None
+            # Pack numbers restart at 1 with each run; what was read on the
+            # old pack 1 (barcode, batch words) must not count for the new one.
+            self.seen = {"n": 0, "lot": set(), "dates": set(), "time": set(), "bn": set(), "kw": {}}
 
     def submit(self, n, attempt, jpg, track, sharp, nv12=None):
         """
@@ -1808,6 +2049,34 @@ class Reader(threading.Thread):
             "latency_ms": int((time.time() - job["at"]) * 1000),
         }
 
+        # EAN-13 barcode on the same pack, searched in the whole frame: the
+        # tracked pack box can miss the label (it missed it on a real run) and
+        # nothing else on the belt carries a barcode. Several looks at one
+        # pack: once a valid one has been read it is kept and not searched for again.
+        with self.lock:
+            bc_known = self.seen.get("bc", "") if self.seen["n"] == job["n"] else ""
+        bc = {"text": bc_known, "rotate": 0, "ms": 0}
+        exp_ean = catalogue_ean(run.get("product", ""), run.get("recipe", ""))
+        if not bc_known and barcode.available():
+            try:
+                # The pack first, with a generous margin: a 5 MP whole-frame
+                # search cost up to ~0.9 s. The whole frame is still the
+                # fallback (the tracked box has missed the label before), on a
+                # short budget so a pack with no barcode is not slow to fail.
+                mx, my = int(0.35 * pw), int(0.35 * ph)
+                bx0, by0 = max(0, px - mx), max(0, py - my)
+                bx1, by1 = min(W, px + pw + mx), min(H, py + ph + my)
+                if (bx1 - bx0) * (by1 - by0) < 0.8 * W * H:
+                    bc = barcode.read_ean13(self._crop(dev, frame, bx0, by0, bx1, by1),
+                                            expect=exp_ean, budget_ms=BARCODE_PACK_BUDGET_MS)
+                if not bc["text"]:
+                    bc = barcode.read_ean13(self._crop(dev, frame, 0, 0, W, H), expect=exp_ean,
+                                            budget_ms=BARCODE_FRAME_BUDGET_MS)
+            except Exception as exc:
+                print("[reader] barcode read failed: %s" % exc, flush=True)
+        result["barcode"] = {"text": bc["text"], "format": "EAN-13" if bc["text"] else "",
+                             "ms": bc["ms"]}
+
         # Thumbnail of what was read, for the panel.
         thumb = None
         b = r["box"]
@@ -1821,12 +2090,12 @@ class Reader(threading.Thread):
                     turns = {90: cv2.ROTATE_90_CLOCKWISE, 180: cv2.ROTATE_180,
                              270: cv2.ROTATE_90_COUNTERCLOCKWISE}[r["rotate"]]
                     crop = cv2.rotate(crop, turns)
-                ok, enc = cv2.imencode(".jpg", crop, [cv2.IMWRITE_JPEG_QUALITY, 82])
+                ok, enc = cv2.imencode(".jpg", enhance_for_display(crop, 1100), [cv2.IMWRITE_JPEG_QUALITY, 85])
                 thumb = enc.tobytes() if ok else None
         else:
             crop = self._crop(dev, frame, px, py, px + pw, py + ph)
             if crop.size:
-                ok, enc = cv2.imencode(".jpg", crop, [cv2.IMWRITE_JPEG_QUALITY, 70])
+                ok, enc = cv2.imencode(".jpg", enhance_for_display(crop, 1100), [cv2.IMWRITE_JPEG_QUALITY, 80])
                 thumb = enc.tobytes() if ok else None
 
         # Several looks at one pack: a field read correctly on any of them
@@ -1849,6 +2118,7 @@ class Reader(threading.Thread):
             # Per detected line only: matching against everything joined lets
             # a short keyword land inside an unrelated number on a busy pack.
             texts = [l["text"] for l in (result.get("all_lines") or [])]
+            self.seen.setdefault("txt", set()).update(texts)
             for b in self.batches:
                 hits = self.seen["kw"].setdefault(b["id"], set())
                 for k in b.get("keywords", []):
@@ -1859,6 +2129,10 @@ class Reader(threading.Thread):
                 self.seen["time"].add(f["time"])
             self.seen["dates"].update(f.get("dates") or [])
             seen = self.seen
+            if result["barcode"]["text"]:
+                seen["bc"] = result["barcode"]["text"]
+            elif seen.get("bc"):
+                result["barcode"] = {"text": seen["bc"], "format": "EAN-13", "ms": 0}
             if saved_seen is not None:
                 self.seen = saved_seen
         if expected:
@@ -1918,6 +2192,31 @@ class Reader(threading.Thread):
         else:
             # New product, no batch codes taught yet: show what was read, judge nothing.
             result["verdict"] = {"state": "none", "batch": "", "id": "", "text": ""}
+        # Two inspections, both must pass: the barcode against the catalogue's
+        # EAN-13, and every label detail the recipe lists (batch no, dates,
+        # MRP ...) against what was read off the pack over all looks.
+        bc = result["barcode"]
+        if exp_ean:
+            bc["expected"] = exp_ean
+            bc["ok"] = bc["text"] == exp_ean
+        b_run = next((b for b in self.batches if b["id"] == run.get("recipe")), None)
+        v = result["verdict"]
+        fields = []
+        if b_run is None:
+            dstate = "none"
+        else:
+            fields = inspect_details(b_run, seen["kw"].get(b_run["id"], set()), seen.get("txt", set()))
+            if v.get("state") == "fail" and v.get("batch"):
+                dstate = "wrong"                 # the pack is a different known batch
+                fields.insert(0, {"label": "Batch", "expected": b_run["name"], "read": v["batch"], "state": "wrong"})
+            elif any(f["state"] == "wrong" for f in fields):
+                dstate = "wrong"
+            elif v.get("state") == "pass" and all(f["state"] == "ok" for f in fields):
+                dstate = "ok"
+            else:
+                dstate = "incomplete"
+        result["verdict"], result["checks"] = judge(
+            v, dstate, fields, bc["text"], exp_ean, b_run["name"] if b_run else "")
         with self.lock:
             cur = self.current
             same_pack = cur.get("n") == job["n"] and cur.get("state") == "done"
@@ -1925,7 +2224,9 @@ class Reader(threading.Thread):
             def rank(x):
                 m = x.get("match") or {}
                 v = x.get("verdict") or {}
-                return (1 if v.get("state") == "pass" else 0, 1 if v.get("batch") else 0,
+                okf = sum(1 for f in ((x.get("checks") or {}).get("details") or {}).get("fields", [])
+                          if f.get("state") == "ok")
+                return (1 if v.get("state") == "pass" else 0, okf, 1 if v.get("batch") else 0,
                         1 if (m.get("checked") and m.get("ok")) else 0,
                         x.get("code_score", 0) or 0, x.get("conf", 0) or 0)
             # A look at an earlier pack that lands after a newer pack has been
@@ -1956,6 +2257,9 @@ class Reader(threading.Thread):
 
         # "in N ms" is the pass that produced the result (unchanged); the
         # bracket is the whole look: every pass, the verdict and the thumbnail.
+        if result["barcode"]["text"]:
+            print("[reader] pack %d barcode EAN-13 %s (%d ms)" % (
+                job["n"], result["barcode"]["text"], result["barcode"]["ms"]), flush=True)
         print("[reader] pack %d attempt %d: %r conf %.0f rot %d in %d ms (%d reads)%s [look %d ms, %d passes, rec %s]" % (
             job["n"], job["attempt"], r["text"].replace("\n", " | "), r["conf"], r["rotate"],
             r["ms"], r["reads"], (" " + r["error"]) if r["error"] else "",
@@ -2161,15 +2465,26 @@ class Service:
         self._camera_warned = ""
         self.focusing = False
         self.focus_progress = 0.0
+        self.closing = False
         threading.Thread(target=self._supervise, daemon=True).start()
 
     def close(self):
         """Release the GPU engines and the GPIO line; safe to call twice."""
-        cam = self.cam
-        if isinstance(cam, AravisCamera):
-            # Aravis's C++ stream thread aborts the process if it is still
-            # alive at interpreter exit: stop and join it first.
+        if getattr(self, "closing", False):
+            return
+        # Stop the supervisor respawning a camera while we tear down.
+        self.closing = True
+        with self.cam_lock:
+            cam = self.cam
+        if cam is not None:
+            # Aravis's C++ stream thread (and GStreamer / cv2 threads) abort the
+            # process if still alive at interpreter exit: stop and join first.
             cam.stop_flag = True
+            try:
+                if cam.proc is not None:
+                    cam.proc.kill()
+            except Exception:
+                pass
             cam.join(timeout=4.0)
         self.reader.close()
         self.proximity.close()
@@ -2460,7 +2775,9 @@ class Service:
                         continue
                     out.append({"id": r.get("id", ""), "name": r.get("name", ""), "expected": sample,
                                 "fields": ocr.find_codes(sample),
-                                "keywords": [ocr.squash(k) for k in (r.get("keywords") or []) if k.strip()]})
+                                "keywords": [ocr.squash(k) for k in (r.get("keywords") or []) if k.strip()],
+                                "kw_raw": [k for k in (r.get("keywords") or []) if k.strip()],
+                                "sample": sample})
         except (OSError, ValueError):
             pass
         self.reader.batches = out
@@ -2831,7 +3148,12 @@ class Service:
         if cam is not None and hasattr(cam, "ae_hold"):
             # light adaptation meters the empty belt only, never a pack
             snap = self.counter.snapshot()
-            cam.ae_hold = bool(snap[0] or snap[2] is not None or self.transit is not None or self.focusing)
+            # A whole-frame brightness change (shift pinned at its limit) is the
+            # light moving, not a pack: keep adapting or the exposure can never
+            # recover and the "pack" never leaves the gate.
+            lighting = abs(self.counter.shift) >= 0.9 * SHIFT_CLAMP
+            cam.ae_hold = bool((snap[0] or snap[2] is not None or self.transit is not None or self.focusing)
+                               and not lighting)
 
         if work is None or jpg is None:
             return
@@ -2895,14 +3217,17 @@ class Service:
             sharp /= max(1.0, getattr(jpg, "scale", 1.0))
             inside = (track["x"] > 0.02 and track["y"] > 0.02
                       and track["x"] + track["w"] < 0.98 and track["y"] + track["h"] < 0.98
-                      and track["w"] * track["h"] > 0.01)
-            score = sharp * (1.0 if inside else 0.25)
+                      and track["w"] * track["h"] > 0.01
+                      and not track.get("edge"))          # changed area reaching the border = pack cut off
+            cx, cy = track["x"] + track["w"] / 2.0, track["y"] + track["h"] / 2.0
+            centred = CENTRE_BAND[0] <= cx <= CENTRE_BAND[1] and CENTRE_BAND[0] <= cy <= CENTRE_BAND[1]
+            score = sharp * (1.0 if inside else 0.25) * (1.0 if centred else 0.6)
             if score > tr["best_score"]:
                 tr["best"] = (jpg, full, dict(track), sharp)
                 tr["best_score"] = score
-            tr["inside"] = tr["inside"] + 1 if inside else 0
+            tr["inside"] = tr["inside"] + 1 if (inside and centred) else 0
             tr["max_sharp"] = max(tr.get("max_sharp", 0.0), sharp if inside else 0.0)
-            sharp_enough = inside and sharp >= SHARP_FRACTION * tr["max_sharp"]
+            sharp_enough = inside and centred and sharp >= SHARP_FRACTION * tr["max_sharp"]
             if tr["fired"] == 0 and tr["inside"] >= self.inside_frames and sharp_enough:
                 self._fire(tr, 1, now)
             elif (gpu and 0 < tr["fired"] < max_attempts and sharp_enough
@@ -2938,7 +3263,7 @@ class Service:
 
     def _supervise(self):
         last_engine_check = 0.0
-        while True:
+        while not self.closing:
             # Engines are built in the background at install time (models/build.sh);
             # pick them up the moment all three exist, no restart needed.
             if (self.reader.gpu is None and ppocr is not None and ppocr.available()
@@ -3325,6 +3650,12 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/gate/set":
             self._json({"ok": True, "gate": svc.set_gate(p)})
 
+        elif path == "/belt/events":
+            with svc.counter.lock:
+                evs = list(svc.counter.events)
+            cam = svc.cam
+            self._json({"fps": getattr(cam, "fps", 0.0) if cam is not None else 0.0, "events": evs})
+
         elif path == "/belt/learn":
             svc.counter.start_learning()
             self._json({"ok": True})
@@ -3360,6 +3691,17 @@ class Handler(BaseHTTPRequestHandler):
             with svc.reader.lock:
                 lp = svc.reader.last_pack
             self._send(lp["jpg"] if lp else _placeholder("NO PACK", "pass a pack first"), "image/jpeg")
+
+        elif path == "/ocr/view.jpg":
+            with svc.reader.lock:
+                lp = svc.reader.last_pack
+            out = None
+            if lp:
+                im = cv2.imdecode(np.frombuffer(lp["jpg"], np.uint8), cv2.IMREAD_COLOR)
+                if im is not None:
+                    ok, enc = cv2.imencode(".jpg", enhance_for_display(im, 1600), [cv2.IMWRITE_JPEG_QUALITY, 86])
+                    out = enc.tobytes() if ok else None
+            self._send(out if out else _placeholder("NO PACK", "pass a pack first"), "image/jpeg")
 
         elif path == "/ocr/frame.jpg":
             with svc.reader.lock:
@@ -3412,12 +3754,32 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    import traceback
     SVC = Service()
-    atexit.register(SVC.close)
     # systemd stops the unit with SIGTERM: turn it into a normal exit so the
-    # engines and the GPIO line are released by the hooks above.
+    # engines and the GPIO line are released below.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     srv = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
     srv.daemon_threads = True
     print("[counter] serving on http://0.0.0.0:%d/" % PORT, flush=True)
-    srv.serve_forever()
+    code = 0
+    try:
+        srv.serve_forever()
+    except SystemExit as exc:
+        code = exc.code if isinstance(exc.code, int) else 0
+    except KeyboardInterrupt:
+        pass
+    except BaseException:
+        traceback.print_exc()          # keep the real cause in the log
+        code = 1
+    finally:
+        try:
+            srv.server_close()
+            SVC.close()
+        except Exception:
+            traceback.print_exc()
+        sys.stdout.flush()
+        sys.stderr.flush()
+        # Skip interpreter finalization: daemon threads still inside cv2/numpy
+        # would be force-unwound through C++ frames and abort() the process.
+        os._exit(code)
