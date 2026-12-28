@@ -454,25 +454,54 @@ def _norm_kw(s):
     return squash(s).replace("\n", "").translate(_CONFUSE)
 
 
+def _standalone(raw, n, k):
+    """
+    True when `k` occurs in `n` (the confusion-normalised line) without being part
+    of a longer number: no real digit of the line directly before or after it.
+    `raw` is the same line before the O/0-style confusions were applied, so a
+    letter that only looks like a digit ("Rs" -> "R5") does not count as one.
+    """
+    i = n.find(k)
+    while i >= 0:
+        before = raw[i - 1] if i > 0 else ""
+        after = raw[i + len(k)] if i + len(k) < len(raw) else ""
+        if not (before.isdigit() or after.isdigit()):
+            return True
+        i = n.find(k, i + 1)
+    return False
+
+
 def keyword_hit(keyword, texts):
     """
     Is this keyword present in any of the read texts, allowing the confusions
-    a dot-matrix read produces (O/0, D/0, I/1, S/5, B/8, A/R...)?  Exact after
-    confusion-normalising, or a same-length window of the text at >= 0.8
-    similarity for keywords of five characters or more.
+    a dot-matrix read produces (O/0, D/0, I/1, S/5, B/8, A/R...)?
+
+    A keyword with digits that matter (a date, a price, a batch id: three or
+    more digits) must match exactly after those confusions, and not as part of a
+    longer number: 31/05/2027 is not 30/05/2027, 189.00 is not 139.00. Plain text
+    (a product name) also matches a same-length window of the line at >= 0.8
+    similarity when it is eight characters or more, to ride out a misread letter.
     """
     k = _norm_kw(keyword)
     if not k:
         return False
+    exact = sum(ch.isdigit() for ch in k) >= 3
     for t in texts:
-        n = _norm_kw(t)
+        raw = squash(t).replace("\n", "")
+        n = raw.translate(_CONFUSE)
         # A short keyword must be (most of) the line it is found in: "INDIA"
         # as a product name is a line of its own, "India" inside an address
         # line is not evidence of anything.
         slack = 12 if any(ch.isdigit() for ch in k) else 6      # "NETWEIGHT:150G" carries its label
-        if k in n and len(n) <= max(2 * len(k), len(k) + slack):
-            return True
-        if len(k) >= 8 and len(n) >= len(k):          # fuzzy only for long ids
+        if exact and len(k) >= 6:
+            # a date, a long price or a batch id: found exactly, as its own number,
+            # anywhere in the line - the label is often glued on ("Packing:01/12/2026")
+            if k in n and _standalone(raw, n, k):
+                return True
+        elif k in n and len(n) <= max(2 * len(k), len(k) + slack):
+            if not exact or _standalone(raw, n, k):
+                return True
+        if not exact and len(k) >= 8 and len(n) >= len(k):      # fuzzy only for long text
             for i in range(0, len(n) - len(k) + 1):
                 if difflib.SequenceMatcher(None, k, n[i:i + len(k)]).ratio() >= 0.8:
                     return True
