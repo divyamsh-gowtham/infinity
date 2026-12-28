@@ -274,6 +274,11 @@ GPU_ATTEMPTS = 6
 # is already read both ways up (no 180-degree classifier engine), so 270 is the
 # 90 pass turned over; PROINSPECT_READ_ROTATIONS=0,90 drops it (see bench/).
 READ_ROTATIONS = tuple(int(x) for x in os.environ.get("PROINSPECT_READ_ROTATIONS", "0,90,270").split(",") if x.strip())
+# Stop reading as soon as every label field the recipe lists has been found in
+# this look (the extra rotations and tiles only re-read the same words). A look
+# that stopped early and does not end in a clean PASS is redone in full, so a
+# FAIL is never decided on a shortened look.  PROINSPECT_EARLY_STOP=0 turns it off.
+EARLY_STOP = os.environ.get("PROINSPECT_EARLY_STOP", "1") != "0"
 GPU_ATTEMPT_GAP = 0.1              # seconds between reads of the same pack
 BARCODE_PACK_BUDGET_MS = 1200      # barcode search on the pack box
 BARCODE_FRAME_BUDGET_MS = 400      # then the whole frame, only if the box found none
@@ -1906,13 +1911,34 @@ class Reader(threading.Thread):
     def _read_pass(self, *args, **kw):
         """One GPU OCR pass; counted so the log shows what a look really cost."""
         self._passes += 1
-        return ocr.read_pack_gpu(*args, **kw)
+        r = ocr.read_pack_gpu(*args, **kw)
+        self._look_lines.extend(r.get("all_lines") or [])
+        return r
 
-    def _process(self, job):
+    def _fields_complete(self, run, n):
+        """True when every label field of the running recipe is already read in this look."""
+        b = next((x for x in self.batches if x["id"] == run.get("recipe")), None)
+        if b is None or not b.get("keywords"):
+            return False
+        texts = [l["text"] for l in self._look_lines]
+        with self.lock:
+            same = self.seen["n"] == n
+            hits = set(self.seen["kw"].get(b["id"], ())) if same else set()
+            prior = set(self.seen.get("txt", ())) if same else set()
+        for k in b["keywords"]:
+            if k and ocr.keyword_hit(k, texts):
+                hits.add(k)
+        fields = inspect_details(b, hits, prior | set(texts))
+        return bool(fields) and all(f["state"] == "ok" for f in fields)
+
+    def _process(self, job, full_look=False):
         t_look = time.time()
         if callable(job["jpg"]):                # a LazyJpeg: encoded here, off the capture thread
             job["jpg"] = job["jpg"]()
         self._passes = 0
+        self._look_lines = []
+        self._stopped = ""
+        early = EARLY_STOP and not full_look
         dev, frame = self._frame_of(job)
         H, W = (dev.h, dev.w) if dev is not None else frame.shape[:2]
         t = job["track"] or {"x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0}
@@ -1971,10 +1997,17 @@ class Reader(threading.Thread):
                     if best is None or (rr["text"] and not best["text"]) or (
                             rr["text"] and (rr.get("code_score", 0), rr.get("conf", 0)) > (best.get("code_score", 0), best.get("conf", 0))):
                         best = rr
+                    if early and self._fields_complete(run, job["n"]):
+                        self._stopped = self._stopped or "all fields read"
+                        break                  # the other rotations would re-read the same words
                 best["all_lines"] = pooled
                 return best
-            full = read_box((px, py, pw, ph))
-            if max(pw, ph) > 1300:
+            if early and r is not None and self._fields_complete(run, job["n"]):
+                full = r                       # the code window already read everything
+                self._stopped = "all fields read in the code window"
+            else:
+                full = read_box((px, py, pw, ph))
+            if max(pw, ph) > 1300 and not (early and self._stopped):
                 # A big pack box (or a bloated one) is downscaled so far that the
                 # words vanish: read it again in four overlapping tiles, in the
                 # orientation the whole-pack pass read best (a pack lies one
@@ -1983,16 +2016,24 @@ class Reader(threading.Thread):
                 tiles = []
                 for ix in (0, 1):
                     for iy in (0, 1):
+                        if early and self._stopped:
+                            break
                         tx = px + int(ix * pw * 0.42); ty = py + int(iy * ph * 0.42)
                         tiles.append(read_box((tx, ty, int(pw * 0.58), int(ph * 0.58)), rots=[best_rot["rot"]]))
-                if self.gain and self.gain > 1.0:
+                        if early and self._fields_complete(run, job["n"]):
+                            self._stopped = "all fields read"
+                if self.gain and self.gain > 1.0 and not (early and self._stopped):
                     # Dark cartons carry their product words in small print:
                     # a finer 3x3 pass, upscaled, in the orientation that read
                     # best, so 20 px words become 40 px words for the detector.
                     for ix in range(3):
                         for iy in range(3):
+                            if early and self._stopped:
+                                break
                             tx = px + int(ix * pw * 0.30); ty = py + int(iy * ph * 0.30)
                             tiles.append(read_box((tx, ty, int(pw * 0.40), int(ph * 0.40)), rots=[best_rot["rot"]]))
+                            if early and self._fields_complete(run, job["n"]):
+                                self._stopped = "all fields read"
                 extra = [l for t in tiles for l in (t.get("all_lines") or [])]
                 full["all_lines"] = list(full.get("all_lines") or []) + [l for l in extra if l not in (full.get("all_lines") or [])]
                 if not full["text"]:
@@ -2217,6 +2258,12 @@ class Reader(threading.Thread):
                 dstate = "incomplete"
         result["verdict"], result["checks"] = judge(
             v, dstate, fields, bc["text"], exp_ean, b_run["name"] if b_run else "")
+        if self._stopped and not full_look and result["checks"]["details"]["state"] != "ok":
+            # Stopped early but the label details did not come out clean: never
+            # decide a FAIL on a shortened look - read the pack in full instead.
+            print("[reader] pack %d: stopped early (%s) but details %s - reading in full" % (
+                job["n"], self._stopped, result["checks"]["details"]["state"]), flush=True)
+            return self._process(job, full_look=True)
         with self.lock:
             cur = self.current
             same_pack = cur.get("n") == job["n"] and cur.get("state") == "done"
@@ -2264,7 +2311,9 @@ class Reader(threading.Thread):
             job["n"], job["attempt"], r["text"].replace("\n", " | "), r["conf"], r["rotate"],
             r["ms"], r["reads"], (" " + r["error"]) if r["error"] else "",
             int((time.time() - t_look) * 1000), self._passes,
-            getattr(self.gpu, "rec_mode", "-") if self.gpu is not None else "cpu"), flush=True)
+            (getattr(self.gpu, "rec_mode", "-") if self.gpu is not None else "cpu")
+            + ((", stopped: " + self._stopped) if self._stopped else "")
+            + (", full look" if full_look else "")), flush=True)
 
     def _process_count(self, job, frame, pack, run):
         """Piece counting instead of reading: how many gums are in the strip."""
