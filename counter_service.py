@@ -165,8 +165,8 @@ CONTROL_ALLOWLIST = ("focus_absolute", "focus_automatic_continuous", "auto_expos
                      "exposure_time_absolute", "exposure_dynamic_framerate", "brightness",
                      "contrast", "gamma", "sharpness", "backlight_compensation",
                      "power_line_frequency", "white_balance_automatic",
-                     "gain_db", "light_adapt", "ae_target", "ae_gain_max_db")   # industrial cameras only
-GENICAM_ONLY = ("gain_db", "light_adapt", "ae_target", "ae_gain_max_db")   # not V4L2: never sent to a UVC camera
+                     "gain_db", "light_adapt", "ae_target", "ae_gain_max_db", "frame_rotate")   # industrial cameras only
+GENICAM_ONLY = ("gain_db", "light_adapt", "ae_target", "ae_gain_max_db", "frame_rotate")   # not V4L2: never sent to a UVC camera
 
 # Room-light adaptation (industrial camera). The belt, with nothing on it, is
 # held at ae_target grey levels. The exposure the operator chose is the longest
@@ -287,6 +287,9 @@ BARCODE_FRAME_BUDGET_MS = 400      # then the whole frame, only if the box found
 # view (fraction of the frame), so the label is whole and the pack is steady.
 # A pack that never gets there is still read when the gate clears.
 CENTRE_BAND = (0.30, 0.70)
+OVERSIZE_AREA = 0.25               # a cut-off pack covering this much of the view is read as it passes
+OVERSIZE_BAND = (0.15, 0.85)       # ... with its visible part this near the middle
+MIN_PACK_AREA = 0.10               # smaller than this is not a pack: never chosen as the frame to read
 # A further look at a pack is only queued while the reader has nothing
 # waiting: a look that would sit behind other looks reads a stale frame late,
 # and delays the next pack's first result. The first look of every pack and
@@ -993,6 +996,25 @@ class Deflicker:
         return g
 
 
+# The print runs sideways in the camera frame (top of the letters to the right),
+# so the picture shown on the panel is turned this many degrees clockwise to
+# read upright. It follows the camera mount, not the OCR's trial rotation.
+THUMB_UPRIGHT_CW = int(os.environ.get("PROINSPECT_THUMB_ROTATE", "270"))
+
+
+def _upright(img):
+    code = {90: cv2.ROTATE_90_CLOCKWISE, 180: cv2.ROTATE_180,
+            270: cv2.ROTATE_90_COUNTERCLOCKWISE}.get(THUMB_UPRIGHT_CW % 360)
+    return img if code is None else cv2.rotate(img, code)
+
+
+def rotate_frame(img, deg):
+    """Rotate a frame counter-clockwise by 0/90/180/270 degrees."""
+    deg = int(deg or 0) % 360
+    code = {90: cv2.ROTATE_90_COUNTERCLOCKWISE, 180: cv2.ROTATE_180, 270: cv2.ROTATE_90_CLOCKWISE}.get(deg)
+    return img if code is None else cv2.rotate(img, code)
+
+
 class LazyJpeg:
     """
     One camera frame whose full-size JPEG is only made if somebody asks.
@@ -1002,7 +1024,8 @@ class LazyJpeg:
     few frames kept for the reader are encoded - by the reader thread, on call.
     """
 
-    def __init__(self, mosaic, fmt, scale=1.0):
+    def __init__(self, mosaic, fmt, scale=1.0, rot=0):
+        self.rot = rot
         self._mosaic, self._fmt, self.scale = mosaic, fmt, scale   # scale > 1: a dark phase of the light, boosted
         self._jpg = None
         self._lock = threading.Lock()
@@ -1013,6 +1036,7 @@ class LazyJpeg:
                 bgr = _debayer(self._mosaic, self._fmt)
                 if abs(self.scale - 1.0) > 0.004:
                     bgr = cv2.convertScaleAbs(bgr, alpha=self.scale)     # undo this frame's flicker
+                bgr = rotate_frame(bgr, self.rot)
                 ok, enc = cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, RAW_QUALITY])
                 if not ok:
                     raise ValueError("JPEG encode failed")
@@ -1129,11 +1153,12 @@ class AravisCamera(threading.Thread):
                 ok = False
         return ok
 
-    def _panel(self, mosaic, fmt, scale=1.0):
+    def _panel(self, mosaic, fmt, scale=1.0, rot=0):
         bgr = _debayer(mosaic, fmt)
         small = cv2.resize(bgr, (SERVE_W, SERVE_H), interpolation=cv2.INTER_AREA)
         if abs(scale - 1.0) > 0.004:
             small = cv2.convertScaleAbs(small, alpha=scale)
+        small = rotate_frame(small, rot)
         ok, enc = cv2.imencode(".jpg", small, [cv2.IMWRITE_JPEG_QUALITY, STREAM_QUALITY])
         return enc.tobytes() if ok else None
 
@@ -1252,7 +1277,8 @@ class AravisCamera(threading.Thread):
                 if now - tick >= 2.0:
                     self.fps = count / (now - tick)
                     tick, count = now, 0
-                work = work_from_mosaic(mosaic)
+                rot = int(self.controls.get("frame_rotate", 0))
+                work = rotate_frame(work_from_mosaic(mosaic), rot)
                 scale = 1.0
                 if self.deflicker is not None:
                     scale = 1.0 / self.deflicker.gain(float(cv2.mean(work)[0]), now)
@@ -1262,7 +1288,7 @@ class AravisCamera(threading.Thread):
                     self._ae_step(cam, float(np.median(work[::2, ::2])))   # median: glare patches must not set the exposure
                 except Exception as exc:
                     print("[counter] light adaptation: %s" % exc, flush=True)
-                lazy = LazyJpeg(mosaic, fmt, scale)
+                lazy = LazyJpeg(mosaic, fmt, scale, rot)
                 self._latest = lazy
                 try:
                     self.on_work(work, lazy, now)
@@ -1273,7 +1299,7 @@ class AravisCamera(threading.Thread):
                     # the panel image (debayer, resize, encode: ~10 ms) is made
                     # off this thread so a frame is never held past its 16.7 ms
                     with panel_cv:
-                        panel_job[0] = (mosaic, fmt, scale)
+                        panel_job[0] = (mosaic, fmt, scale, rot)
                         panel_cv.notify()
                 else:
                     with self.cond:
@@ -1906,6 +1932,9 @@ class Reader(threading.Thread):
     @staticmethod
     def _crop(dev, frame, x0, y0, x1, y1):
         """A numpy BGR crop, pulled from the GPU image when that is all there is."""
+        W, H = (dev.w, dev.h) if dev is not None else (frame.shape[1], frame.shape[0])
+        x0, y0 = max(0, min(int(x0), W - 1)), max(0, min(int(y0), H - 1))   # stay inside the frame
+        x1, y1 = max(x0 + 1, min(int(x1), W)), max(y0 + 1, min(int(y1), H))
         if dev is not None:
             return dev.roi(x0, y0, x1 - x0, y1 - y0).download()
         return frame[y0:y1, x0:x1]
@@ -1953,7 +1982,11 @@ class Reader(threading.Thread):
         t0 = time.time()
 
         def one(img, budget):
-            r = barcode.read_ean13(img, expect=exp_ean, budget_ms=budget)
+            try:
+                r = barcode.read_ean13(img, expect=exp_ean, budget_ms=budget)
+            except Exception as exc:          # a bad crop must cost one search, not the read
+                print("[reader] barcode search skipped: %s" % exc, flush=True)
+                r = {"text": "", "rotate": 0, "ms": 0}
             r["t0"] = t0
             return r
         return [self._bc_pool.submit(one, img, b) for img, b in crops]
@@ -2026,11 +2059,18 @@ class Reader(threading.Thread):
                 # pack laid the other way round), the whole pack only if both
                 # find nothing.
                 m = 0.12
+                # A pack longer than the view is cut off by the frame, so its tracked
+                # box is only the part in view and means nothing for a position on the
+                # label: the window is then measured against the whole frame.
+                if (job["track"] or {}).get("edge"):
+                    bx, by, bw, bh = 0, 0, W, H
+                else:
+                    bx, by, bw, bh = px, py, pw, ph
                 rot_first = [self.rotate_hint] + [x for x in READ_ROTATIONS if x != self.rotate_hint]
                 for win in (cw, {"x": 1.0 - cw["x"] - cw["w"], "y": cw["y"], "w": cw["w"], "h": cw["h"]}):
-                    wx = int(px + max(0.0, win["x"] - m) * pw); wy = int(py + max(0.0, win["y"] - m) * ph)
-                    ww = int(min(1.0 - max(0.0, win["x"] - m), win["w"] + 2 * m) * pw)
-                    wh = int(min(1.0 - max(0.0, win["y"] - m), win["h"] + 2 * m) * ph)
+                    wx = int(bx + max(0.0, win["x"] - m) * bw); wy = int(by + max(0.0, win["y"] - m) * bh)
+                    ww = int(min(1.0 - max(0.0, win["x"] - m), win["w"] + 2 * m) * bw)
+                    wh = int(min(1.0 - max(0.0, win["y"] - m), win["h"] + 2 * m) * bh)
                     for rot in rot_first:
                         r = self._read_pass(self.gpu, dev, (wx, wy, ww, wh), expected=run.get("expected", ""),
                                               gain=self.gain, rotate=rot)
@@ -2176,15 +2216,13 @@ class Reader(threading.Thread):
             x1 = int(min(1.0, b["x"] + b["w"] * (1 + m)) * W); y1 = int(min(1.0, b["y"] + b["h"] * (1 + m)) * H)
             crop = self._crop(dev, frame, x0, y0, x1, y1)
             if crop.size:
-                if r["rotate"]:
-                    turns = {90: cv2.ROTATE_90_CLOCKWISE, 180: cv2.ROTATE_180,
-                             270: cv2.ROTATE_90_COUNTERCLOCKWISE}[r["rotate"]]
-                    crop = cv2.rotate(crop, turns)
+                crop = _upright(crop)
                 ok, enc = cv2.imencode(".jpg", enhance_for_display(crop, 1100), [cv2.IMWRITE_JPEG_QUALITY, 85])
                 thumb = enc.tobytes() if ok else None
         else:
             crop = self._crop(dev, frame, px, py, px + pw, py + ph)
             if crop.size:
+                crop = _upright(crop)
                 ok, enc = cv2.imencode(".jpg", enhance_for_display(crop, 1100), [cv2.IMWRITE_JPEG_QUALITY, 80])
                 thumb = enc.tobytes() if ok else None
 
@@ -2838,10 +2876,12 @@ class Service:
                 W, H = lp["size"]
                 px, py, pw, ph = lp["pack"]
                 track = {"x": px / W, "y": py / H, "w": pw / W, "h": ph / H}
+            if track.get("edge"):           # cut-off pack: measure against the whole frame
+                track = {"x": 0.0, "y": 0.0, "w": 1.0, "h": 1.0}
             rx = (fx - track["x"]) / track["w"]; ry = (fy - track["y"]) / track["h"]
             if not (0.0 <= rx <= 1.0 and 0.0 <= ry <= 1.0):
                 return {"ok": False, "error": "tap on the pack itself"}
-            w, h = 0.45, 0.35          # window: 45% x 35% of the pack, around the tap
+            w, h = 0.60, 0.50          # window: 60% x 50% of the pack, around the tap
             self.reader.code_window = {"x": round(min(max(rx - w / 2, 0.0), 1.0 - w), 4),
                                        "y": round(min(max(ry - h / 2, 0.0), 1.0 - h), 4), "w": w, "h": h}
         product = self.run.snapshot().get("product", "")
@@ -3317,9 +3357,19 @@ class Service:
                       and track["x"] + track["w"] < 0.98 and track["y"] + track["h"] < 0.98
                       and track["w"] * track["h"] > 0.01
                       and not track.get("edge"))          # changed area reaching the border = pack cut off
+            area = track["w"] * track["h"]
+            # A pack longer than the view is always cut off at the border. It is
+            # read while it fills a good part of the view, in a wider centre band,
+            # instead of never being "inside" and only read when the gate clears
+            # (the end of the pack, or the empty belt behind it).
+            oversize = bool(track.get("edge")) and area >= OVERSIZE_AREA
+            band = OVERSIZE_BAND if oversize else CENTRE_BAND
+            inside = inside or oversize
             cx, cy = track["x"] + track["w"] / 2.0, track["y"] + track["h"] / 2.0
-            centred = CENTRE_BAND[0] <= cx <= CENTRE_BAND[1] and CENTRE_BAND[0] <= cy <= CENTRE_BAND[1]
+            centred = band[0] <= cx <= band[1] and band[0] <= cy <= band[1]
             score = sharp * (1.0 if inside else 0.25) * (1.0 if centred else 0.6)
+            if not inside and area < MIN_PACK_AREA:
+                score = -1.0                  # a sliver (shadow, empty belt) is never the frame to read
             if score > tr["best_score"]:
                 tr["best"] = (jpg, full, dict(track), sharp)
                 tr["best_score"] = score

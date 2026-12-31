@@ -8,7 +8,7 @@
 <style>
   .work{
     position:relative;z-index:1;flex:1;min-height:0;
-    display:grid;grid-template-columns:1fr 372px;gap:16px;padding:16px 24px;
+    display:grid;grid-template-columns:minmax(0,1fr) 372px;grid-template-rows:minmax(0,1fr);gap:16px;padding:16px 24px;
   }
   /* No box-shadow on these two panels. They cover most of the screen, and with
      the shadow every text change (the clock, the count, the presence value)
@@ -85,7 +85,7 @@
   .count{padding:8px 14px 6px;text-align:center;border-bottom:1px solid var(--line-soft)}
   .count .l{font-family:var(--mono);font-size:10px;letter-spacing:.2em;text-transform:uppercase;color:var(--ink-dim)}
   .count .n{
-    font-family:var(--mono);font-size:62px;font-weight:600;line-height:1;
+    font-family:var(--mono);font-size:44px;font-weight:600;line-height:1;
     letter-spacing:-2px;font-variant-numeric:tabular-nums;color:var(--brand);margin-top:4px;
   }
   /* One-shot flash on each product. There is no GPU here, so this is the only
@@ -105,15 +105,17 @@
   .ocr .lab .sp{flex:1}
   .ocr .pill.big{font-size:9.5px;padding:4px 8px;overflow:hidden;text-overflow:ellipsis;max-width:70%}
   .ocr .thumb{
-    display:block;width:100%;height:clamp(230px,38vh,420px);object-fit:contain;background:#0F1E29;
+    display:block;width:100%;height:clamp(140px,26vh,230px);object-fit:contain;object-position:center;background:#0F1E29;
     border-radius:8px;border:1px solid var(--line);cursor:zoom-in;
   }
   /* picture + verdict + count stay put; everything under them scrolls; the
      Reset / Stop buttons stay reachable at the bottom */
   .details{flex:1 1 auto;min-height:0;overflow-y:auto;overflow-x:hidden;-webkit-overflow-scrolling:touch;
-           overscroll-behavior:contain;scrollbar-width:thin}
-  .details::-webkit-scrollbar{width:8px}
-  .details::-webkit-scrollbar-thumb{background:var(--line);border-radius:4px}
+           overscroll-behavior:contain}
+  /* always-visible, touch-sized bar (overlay scrollbars hide until used) */
+  .details::-webkit-scrollbar{width:16px;-webkit-appearance:none}
+  .details::-webkit-scrollbar-track{background:var(--line-soft);border-left:1px solid var(--line)}
+  .details::-webkit-scrollbar-thumb{background:#7C95A6;border-radius:8px;border:3px solid var(--line-soft);min-height:48px}
   .details .rlog{flex:none;max-height:none;overflow:visible}
   .ocr.imgbox{flex:0 0 auto}
   .ocr.imgbox .lab{margin-bottom:5px}
@@ -272,11 +274,6 @@
       <div class="n" id="count">0</div>
       <div class="s" id="countSub">&nbsp;</div>
     </div>
-    <div class="ocr imgbox">
-      <div class="lab"><span>Inspected pack</span><span class="sp"></span><span class="pill big" id="ocrPill">waiting</span></div>
-      <img class="thumb none" id="ocrThumb" alt="">
-      <div class="zoomhint">TAP PICTURE TO ENLARGE</div>
-    </div>
     <div class="details" id="details">
     <div class="ocr">
       <div class="lab"><span>Batch code &middot; OCR</span></div>
@@ -291,6 +288,11 @@
       <div class="lab"><span>Barcode &middot; EAN-13</span><span class="sp"></span><span class="pill big" id="bcPill">&mdash;</span></div>
       <div class="read" id="bcRead">&mdash;</div>
       <div class="exp"><dt>Expected</dt><dd id="bcExp">&mdash;</dd></div>
+    </div>
+    <div class="ocr imgbox">
+      <div class="lab"><span>Inspected pack</span><span class="sp"></span><span class="pill big" id="ocrPill">waiting</span></div>
+      <img class="thumb none" id="ocrThumb" alt="">
+      <div class="zoomhint">TAP PICTURE TO ENLARGE</div>
     </div>
     <div class="rlog" id="ocrLog"><div class="empty">Each pack's read appears here.</div></div>
     <div class="job">
@@ -584,8 +586,9 @@
         te.style.width = (t.w * 100) + '%'; te.style.height = (t.h * 100) + '%';
         te.className = 'track on';
         if (cw) {
-          ce.style.left = ((t.x + cw.x * t.w) * 100) + '%'; ce.style.top = ((t.y + cw.y * t.h) * 100) + '%';
-          ce.style.width = (cw.w * t.w * 100) + '%'; ce.style.height = (cw.h * t.h * 100) + '%';
+          var b = t.edge ? {x: 0, y: 0, w: 1, h: 1} : t;      // a cut-off pack: the code area is against the whole picture
+          ce.style.left = ((b.x + cw.x * b.w) * 100) + '%'; ce.style.top = ((b.y + cw.y * b.h) * 100) + '%';
+          ce.style.width = (cw.w * b.w * 100) + '%'; ce.style.height = (cw.h * b.h * 100) + '%';
           ce.className = 'codewin on';
         } else { ce.className = 'codewin'; }
       } else { te.className = 'track'; ce.className = 'codewin'; }
