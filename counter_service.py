@@ -900,6 +900,42 @@ def _debayer(arr, fmt):
     return None
 
 
+# The camera's own output (Line 1) flashes the light with every exposure. OFF by
+# default. The flash starts STROBE_LEAD_US before the exposure, because the
+# switch board and the light need time to come on, and lasts STROBE_US in all.
+STROBE = os.environ.get("PROINSPECT_STROBE", "0") == "1"
+STROBE_US = int(os.environ.get("PROINSPECT_STROBE_US", "3000"))
+STROBE_LEAD_US = int(os.environ.get("PROINSPECT_STROBE_LEAD_US", "500"))
+STROBE_INVERT = os.environ.get("PROINSPECT_STROBE_INVERT", "0") == "1"
+
+
+def setup_strobe(dev, longest_exposure_us):
+    """
+    Make Line 1 flash the light. Returns "" when the camera accepted it, else the
+    reason. Never raises: the camera must come up without it.
+    """
+    try:
+        dev.set_string_feature_value("LineSelector", "Line1")
+        try:
+            dev.set_string_feature_value("LineMode", "Strobe")
+        except Exception:
+            pass                       # Line 1 is output-only on some models: nothing to choose
+        dev.set_string_feature_value("LineSource", "ExposureStartActive")
+        dev.set_integer_feature_value("StrobeLineDuration", STROBE_US)
+        dev.set_integer_feature_value("StrobeLineDelay", 0)
+        dev.set_integer_feature_value("StrobeLinePreDelay", STROBE_LEAD_US)
+        dev.set_boolean_feature_value("LineInverter", STROBE_INVERT)
+        dev.set_boolean_feature_value("StrobeEnable", True)
+        if not dev.get_boolean_feature_value("StrobeEnable"):
+            return "the camera did not keep StrobeEnable"
+    except Exception as exc:
+        return str(exc) or type(exc).__name__
+    if STROBE_LEAD_US + longest_exposure_us > STROBE_US:
+        return "flash of %d us is too short for a %.0f us exposure: raise PROINSPECT_STROBE_US" % (
+            STROBE_US, longest_exposure_us)
+    return ""
+
+
 DEFLICKER = os.environ.get("PROINSPECT_DEFLICKER", "1") != "0"
 
 
@@ -1165,6 +1201,9 @@ class AravisCamera(threading.Thread):
             except Exception as exc:
                 print("[counter] aravis frame rate: %s" % exc, flush=True)
             self.apply_controls()
+            if STROBE:
+                problem = setup_strobe(cam.get_device(), self._ae_cap_us())
+                print("[counter] light flash: %s" % (problem or "on, %d us per picture" % STROBE_US), flush=True)
             stream = cam.create_stream(None, None)
             payload = cam.get_payload()
             for _ in range(12):

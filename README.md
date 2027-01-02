@@ -89,6 +89,14 @@ service restart does not lose the tally; reopening the run screen for the same
 job attaches to it rather than resetting. `python3 tests_counter.py` checks
 the counting rules on a simulated belt.
 
+**Light flashed by the camera (optional, off by default).**
+`PROINSPECT_STROBE=1` makes the industrial camera's output Line 1 flash the
+light with every picture, pouch or not. `PROINSPECT_STROBE_US` (3000) is the
+length of a flash and must cover the exposure plus `PROINSPECT_STROBE_LEAD_US`
+(500). If the light is on between pictures and off during them, set
+`PROINSPECT_STROBE_INVERT=1`. The output only switches a switch board, never the
+light itself (25 mA at most). Learn the empty belt again after turning it on.
+
 **How the code is read.** When a pack is counted the capture thread keeps the
 sharpest frame in which the pack is wholly in view, and hands it to a reader
 thread as soon as it has two such frames - so the read lands while the pack is

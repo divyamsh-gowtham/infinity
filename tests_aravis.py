@@ -211,6 +211,30 @@ check("gain_db is allowed and kept off the V4L2 command line",
       "gain_db" in cs.CONTROL_ALLOWLIST and "gain_db" in cs.GENICAM_ONLY)
 
 # 8. room-light adaptation
+class _FakeDev:
+    """A camera's settings; `refuse` are the ones it does not have."""
+    def __init__(self, *refuse):
+        self.f, self.refuse = {}, refuse
+
+    def _set(self, k, v):
+        if k in self.refuse:
+            raise RuntimeError("no " + k)
+        self.f[k] = v
+    set_string_feature_value = set_integer_feature_value = set_boolean_feature_value = _set
+
+    def get_boolean_feature_value(self, k): return self.f[k]
+
+
+_d = _FakeDev()
+check("light flash: Line 1 follows the exposure, with a lead",
+      cs.setup_strobe(_d, 1500.0) == "" and _d.f["LineSelector"] == "Line1" and _d.f["LineSource"] == "ExposureStartActive"
+      and _d.f["StrobeEnable"] is True and (_d.f["StrobeLinePreDelay"], _d.f["StrobeLineDuration"]) == (500, 3000))
+check("light flash: a fixed line mode is fine, a camera without the feature is reported and not fatal",
+      cs.setup_strobe(_FakeDev("LineMode"), 1500.0) == "" and "no StrobeEnable" in cs.setup_strobe(_FakeDev("StrobeEnable"), 1500.0))
+check("light flash: a flash shorter than the exposure is reported", "too short" in cs.setup_strobe(_FakeDev(), 9000.0))
+check("light flash is off by default", cs.STROBE is False)
+
+
 class _AeCam:
     """A camera whose picture level is light x exposure x gain, like the real one."""
     def __init__(self, exp_us=1500.0, gain_db=6.0):
