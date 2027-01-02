@@ -1,0 +1,13 @@
+[Unit]
+Description=ProInspect LED light, switched by the entry and exit sensors
+
+[Service]
+User=jark
+Group=jark
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 /home/jark/proinspect/tools/sensor_light/sensor_light.py
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

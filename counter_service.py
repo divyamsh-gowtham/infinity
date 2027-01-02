@@ -190,6 +190,22 @@ STALE_SECONDS = 3.0                # no frame for this long -> reported offline
 RESCAN_SECONDS = 2.0
 
 
+# A light that tools/sensor_light switches off between pouches: the picture is
+# ignored while it is dark, and while it settles, so the change of light is not
+# counted as a pack. A missing or old state file means the light is not switched.
+LIGHT_GATE = os.environ.get("PROINSPECT_LIGHT_GATE", "0") == "1"
+LIGHT_FILE = pathlib.Path("/dev/shm/proinspect-light")
+LIGHT_SETTLE_SECONDS = 0.1
+
+
+def light_is_off():
+    """True only when the light program says so now."""
+    try:
+        return LIGHT_FILE.read_text() == "off" and time.time() - LIGHT_FILE.stat().st_mtime < 3.0
+    except OSError:
+        return False
+
+
 # Presence is measured on the reduced grey decode (~320 px wide).
 LEARN_FRAMES = 15                  # ~half a second of clear belt
 BLOB_MIN_AREA = 0.004              # of the frame, before a moving region is boxed
@@ -2486,6 +2502,7 @@ class Reader(threading.Thread):
 
 # ------------------------------------------------------------------- service
 class Service:
+    dark_at = 0.0                      # last frame taken with the switched light off
     inside_frames = INSIDE_FRAMES      # raised for a faster camera (see _supervise)
 
     def __init__(self):
@@ -3239,6 +3256,13 @@ class Service:
         Camera frames are analysed continuously; camera presence is the count
         trigger.
         """
+        if LIGHT_GATE:
+            if light_is_off():
+                self.dark_at = now
+            if now - self.dark_at < LIGHT_SETTLE_SECONDS:
+                if self.cam is not None and hasattr(self.cam, "ae_hold"):
+                    self.cam.ae_hold = True        # the exposure must not chase the dark
+                return
         was_learning = self.counter.learning()
         counted = self.counter.feed(work, now)
         if was_learning and not self.counter.learning():
