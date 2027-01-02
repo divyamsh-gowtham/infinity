@@ -189,51 +189,99 @@ RESCAN_SECONDS = 2.0
 PROXIMITY_TRIGGER = os.environ.get("PROINSPECT_PROXIMITY_TRIGGER", "0") == "1"
 PROXIMITY_PIN = int(os.environ.get("PROINSPECT_PROXIMITY_PIN", "15"))
 PROXIMITY_ACTIVE_LOW = os.environ.get("PROINSPECT_PROXIMITY_ACTIVE_LOW", "0") == "1"
+# How long an entry signal waits for the camera to see that pouch. Set it a
+# little above the travel time from the entry sensor to the camera view.
 PROXIMITY_PENDING_SECONDS = float(os.environ.get("PROINSPECT_PROXIMITY_PENDING_SECONDS", "3.0"))
+# Second sensor, after the camera: its OFF edge means the pouch has left. It has
+# its own switch, so the entry sensor can be used before this one is proven.
+EXIT_TRIGGER = os.environ.get("PROINSPECT_EXIT_TRIGGER", "0") == "1"
+EXIT_PIN = int(os.environ.get("PROINSPECT_EXIT_PIN", "7"))
+EXIT_ACTIVE_LOW = os.environ.get("PROINSPECT_EXIT_ACTIVE_LOW",
+                                 os.environ.get("PROINSPECT_PROXIMITY_ACTIVE_LOW", "0")) == "1"
+ZONE_SECONDS = float(os.environ.get("PROINSPECT_ZONE_SECONDS", "15"))   # entry to exit takes at most this long
+SENSOR_POLL_SECONDS = 0.005
+SENSOR_DEBOUNCE_SAMPLES = 3        # a level must hold this many polls (~15 ms) to count
+SENSOR_STUCK_SECONDS = 20.0        # "pouch present" longer than this is reported as a warning
+SENSOR_LATE_SECONDS = 0.3          # an entry signal this soon after the camera saw the pouch is the same pouch
+SENSOR_MISSES = 3                  # consecutive misses before a sensor is reported as faulty
+
 
 class ProximitySensor:
-    """Read an optional Jetson GPIO trigger without changing the camera path."""
+    """
+    One optional GPIO pouch sensor (BOARD pin numbers, input only).
 
-    def __init__(self, pin=PROXIMITY_PIN, active_low=PROXIMITY_ACTIVE_LOW, enabled=PROXIMITY_TRIGGER):
+    A small thread polls the pin, so a short gap between pouches is not lost
+    between two camera frames. update() returns every edge since the last call.
+    """
+
+    def __init__(self, pin=PROXIMITY_PIN, active_low=PROXIMITY_ACTIVE_LOW, enabled=PROXIMITY_TRIGGER, name="entry"):
         self.pin = pin
+        self.name = name
         self.active_low = active_low
         self.enabled = bool(enabled)
         self.available = False
         self.detected = False
-        self.rising = False
-        self.falling = False
+        self.since = time.time()
         self.last_error = ""
+        self._raw = None             # level being debounced; None = nothing read yet
+        self._same = 0
+        self._started = False        # False until the first stable level: that one is not an edge
+        self._events = collections.deque(maxlen=256)
+        self._stop = threading.Event()
+        self._thread = None
         if not self.enabled:
             return
         if GPIO is None:
             self.last_error = "Jetson.GPIO is not installed"
-            print("[proximity] trigger requested but Jetson.GPIO is unavailable", flush=True)
+            print("[proximity] %s: trigger requested but Jetson.GPIO is unavailable" % name, flush=True)
             return
         try:
             GPIO.setmode(GPIO.BOARD)
             GPIO.setup(self.pin, GPIO.IN)
             self.available = True
-            print("[proximity] enabled: BOARD pin %d, active_%s" %
-                  (self.pin, "low" if self.active_low else "high"), flush=True)
+            print("[proximity] %s enabled: BOARD pin %d, active_%s" %
+                  (name, self.pin, "low" if self.active_low else "high"), flush=True)
         except Exception as exc:
             self.last_error = str(exc)
-            print("[proximity] GPIO setup failed: %s" % exc, flush=True)
+            print("[proximity] %s: GPIO setup failed: %s" % (name, exc), flush=True)
+            return
+        self._thread = threading.Thread(target=self._poll, daemon=True, name="sensor-" + name)
+        self._thread.start()
 
-    def update(self):
-        previous = self.detected
-        current = False
-        if self.available:
+    def _poll(self):
+        while not self._stop.wait(SENSOR_POLL_SECONDS):
             try:
                 value = GPIO.input(self.pin)
-                current = (value == GPIO.LOW) if self.active_low else (value == GPIO.HIGH)
-                self.last_error = ""
             except Exception as exc:
+                if str(exc) != self.last_error:
+                    print("[proximity] %s: read failed: %s" % (self.name, exc), flush=True)
                 self.last_error = str(exc)
-                current = False
-        self.detected = current
-        self.rising = current and not previous
-        self.falling = previous and not current
-        return {"detected": self.detected, "rising": self.rising, "falling": self.falling}
+                self._stop.wait(0.5)
+                continue
+            self.last_error = ""
+            self.sample((value == GPIO.LOW) if self.active_low else (value == GPIO.HIGH), time.time())
+
+    def sample(self, present, now):
+        """One reading. An edge is recorded once the new level has held."""
+        if present != self._raw:
+            self._raw, self._same = present, 1
+        else:
+            self._same += 1
+        if self._same != SENSOR_DEBOUNCE_SAMPLES:
+            return
+        if not self._started:
+            self._started = True
+            self.detected, self.since = present, now
+        elif present != self.detected:
+            self.detected, self.since = present, now
+            self._events.append((now, present))
+
+    def update(self):
+        """{"detected", "events"}: events are (time, True = pouch arrived / False = pouch gone)."""
+        events = []
+        while self._events:
+            events.append(self._events.popleft())
+        return {"detected": self.detected, "events": events}
 
     def status(self):
         return {
@@ -242,16 +290,111 @@ class ProximitySensor:
             "pin": self.pin,
             "active_low": self.active_low,
             "detected": self.detected,
+            "since": round(time.time() - self.since, 1),
             "last_error": self.last_error,
         }
 
     def close(self):
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=1.0)
         if GPIO is not None and self.available:
+            self.available = False
             try:
                 GPIO.cleanup(self.pin)
             except Exception:
                 pass
 
+
+class PouchZone:
+    """
+    The pouches between the entry and the exit sensor, oldest first.
+
+    The entry sensor adds a pouch, the camera gives it its number, the exit
+    sensor removes the oldest one. The camera stays the safety net: a pouch it
+    sees without an entry signal is still inspected, and is counted as a miss
+    of the sensor. So a dead or unplugged sensor never lets a pouch through
+    uninspected, it only raises a warning.
+    """
+
+    def __init__(self, has_exit=False):
+        self.has_exit = has_exit
+        self.lock = threading.Lock()
+        self.items = []              # {"at": entry time or None, "n": pack number or None, "seen_at"}
+        self.entry_missed = self.exit_missed = self.not_seen = self.uninspected = 0      # totals of this run
+        self._entry_run = self._exit_run = 0                          # consecutive misses
+
+    def enter(self, t):
+        with self.lock:
+            last = self.items[-1] if self.items else None
+            if last and last["at"] is None and 0 <= t - last["seen_at"] <= SENSOR_LATE_SECONDS:
+                last["at"] = t       # the camera was a moment earlier than the sensor
+                self.entry_missed -= 1
+                self._entry_run = 0
+                return
+            self.items.append({"at": t, "n": None, "seen_at": None, "late": False})
+
+    def waiting(self):
+        """Pouches announced by the entry sensor that the camera has not seen yet."""
+        with self.lock:
+            return sum(1 for i in self.items if i["n"] is None and not i["late"])
+
+    def confirm(self, n, now):
+        """The camera sees pack n. True when the entry sensor had announced it."""
+        with self.lock:
+            for i in self.items:
+                if i["n"] is None and not i["late"]:
+                    i["n"], i["seen_at"] = n, now
+                    self._entry_run = 0
+                    return True
+            self.items.append({"at": None, "n": n, "seen_at": now, "late": False})
+            self.entry_missed += 1
+            self._entry_run += 1
+            return False
+
+    def leave(self):
+        """The exit sensor cleared: the oldest pouch has left. Returns it, or None."""
+        with self.lock:
+            self._exit_run = 0
+            gone = self.items.pop(0) if self.items else None
+            if gone is not None and gone["n"] is None:
+                self.uninspected += 1
+            return gone
+
+    def done(self, n):
+        """Inspection of pack n is over. Without an exit sensor it also leaves the zone here."""
+        if self.has_exit:
+            return
+        with self.lock:
+            self.items = [i for i in self.items if i["n"] != n]
+
+    def expire(self, now):
+        with self.lock:
+            keep = []
+            for i in self.items:
+                if i["n"] is None and not i["late"] and now - i["at"] > PROXIMITY_PENDING_SECONDS:
+                    i["late"] = True
+                    self.not_seen += 1
+                    print("[proximity] entry signal, but the camera saw no pouch within %.1f s" %
+                          PROXIMITY_PENDING_SECONDS, flush=True)
+                    if not self.has_exit:
+                        continue
+                if now - (i["at"] if i["at"] is not None else i["seen_at"]) > ZONE_SECONDS:
+                    if self.has_exit and i["n"] is not None:
+                        self.exit_missed += 1
+                        self._exit_run += 1
+                        print("[proximity] pack %d never reached the exit sensor" % i["n"], flush=True)
+                    continue
+                keep.append(i)
+            self.items = keep
+
+    def status(self):
+        with self.lock:
+            return {"inside": len(self.items), "entry_missed": self.entry_missed,
+                    "exit_missed": self.exit_missed, "not_seen_by_camera": self.not_seen,
+                    "uninspected": self.uninspected,
+                    "entry_faulty": self._entry_run >= SENSOR_MISSES,
+                    "exit_faulty": self._exit_run >= SENSOR_MISSES}
 
 
 # Presence is measured on the reduced grey decode (~320 px wide).
@@ -280,6 +423,10 @@ READ_ROTATIONS = tuple(int(x) for x in os.environ.get("PROINSPECT_READ_ROTATIONS
 # that stopped early and does not end in a clean PASS is redone in full, so a
 # FAIL is never decided on a shortened look.  PROINSPECT_EARLY_STOP=0 turns it off.
 EARLY_STOP = os.environ.get("PROINSPECT_EARLY_STOP", "1") != "0"
+# While a newer pack is already waiting, a look starts no further OCR pass after
+# this long and is judged on what it has read: a missing field is a FAIL, never
+# a PASS. With nothing waiting a look takes the time it needs. 0 = no limit.
+LOOK_SECONDS = float(os.environ.get("PROINSPECT_LOOK_SECONDS", "0.7"))
 GPU_ATTEMPT_GAP = 0.1              # seconds between reads of the same pack
 BARCODE_PACK_BUDGET_MS = 1200      # barcode search on the pack box
 BARCODE_FRAME_BUDGET_MS = 400      # then the whole frame, only if the box found none
@@ -1782,6 +1929,8 @@ class Reader(threading.Thread):
         self.lock = threading.Lock()
         self.on_accepted_result = None
         self.report_error = ""
+        self._reported = collections.OrderedDict()   # pack number -> rank of the result in the report
+        self._look_t0 = 0.0
         self.current = {"state": "idle", "n": 0}
         self.log = collections.deque(maxlen=6)
         self.thumbs = collections.OrderedDict()      # n -> jpeg bytes
@@ -1805,6 +1954,7 @@ class Reader(threading.Thread):
             self.log.clear()
             self.thumbs.clear()
             self.frame_jpg = None
+            self._reported.clear()
             # Pack numbers restart at 1 with each run; what was read on the
             # old pack 1 (barcode, batch words) must not count for the new one.
             self.seen = {"n": 0, "lot": set(), "dates": set(), "time": set(), "bn": set(), "kw": {}}
@@ -1823,6 +1973,7 @@ class Reader(threading.Thread):
         job = {"n": n, "attempt": attempt, "jpg": jpg, "nv12": nv12, "track": track, "sharp": sharp,
                "at": time.time()}
         dropped = 0
+        lost = []
         with self.q_cond:
             if attempt == 1:
                 keep = [j for j in self.q if j["n"] >= n or j["attempt"] == 1]
@@ -1833,6 +1984,8 @@ class Reader(threading.Thread):
                 victim = extra[0] if extra else self.q[0]
                 self.q.remove(victim)
                 dropped += 1
+                if victim["attempt"] == 1:
+                    lost.append(victim)
             self.q.append(job)
             self.q_cond.notify()
             waiting = len(self.q)
@@ -1843,6 +1996,42 @@ class Reader(threading.Thread):
             # one is read but never takes the panel back
             if n >= (self.current.get("n") or 0) and (self.current.get("n") != n or self.current.get("state") != "done"):
                 self.current = {"state": "reading", "n": n, "attempt": attempt}
+        for j in lost:
+            self.report_unread(j["n"], "not read: the reader was too far behind", j["at"])
+
+    def _first_report(self, n, rank):
+        """True when this result belongs in the report: the first for pack n, or better than the one there. Call with self.lock held."""
+        if n in self._reported and not rank > self._reported[n]:
+            return False
+        self._reported[n] = rank
+        while len(self._reported) > 200:
+            self._reported.popitem(last=False)
+        return True
+
+    def report_unread(self, n, reason, at=None):
+        """A pack that could not be read goes into the report as a FAIL, never as a gap."""
+        if not self.batches and not self.count_spec:
+            return                     # nothing is judged for this product
+        with self.lock:
+            if not self._first_report(n, (-1,)):
+                return
+        print("[reader] pack %d: %s" % (n, reason), flush=True)
+        self._report_accepted({"n": n, "text": "", "fields": {}, "conf": 0.0, "ms": 0, "engine": "",
+                               "verdict": {"state": "fail", "evidence": reason}},
+                              self.runstate.snapshot(), at if at is not None else time.time())
+
+    def _log_entry(self, entry):
+        """Keep the log in pack order, one line per pack. Call with self.lock held."""
+        items = [e for e in self.log if e["n"] != entry["n"]] + [entry]
+        items.sort(key=lambda e: e["n"])
+        self.log = collections.deque(items[-self.log.maxlen:], maxlen=self.log.maxlen)
+
+    def _out_of_time(self, n):
+        """A newer pack is waiting and this look has used its time."""
+        if LOOK_SECONDS <= 0 or time.time() - self._look_t0 < LOOK_SECONDS:
+            return False
+        with self.q_cond:
+            return any(j["n"] > n for j in self.q)
 
     def backlog(self):
         """Looks waiting in the queue (not counting the one being read)."""
@@ -1869,6 +2058,7 @@ class Reader(threading.Thread):
                     self._process(job)
             except Exception as exc:
                 print("[reader] pack %d failed: %s" % (job["n"], exc), flush=True)
+                self.report_unread(job["n"], "not read: %s" % exc, job["at"])
                 with self.lock:
                     if self.current.get("n", 0) <= job["n"]:
                         self.current = {"state": "done", "n": job["n"], "attempt": job["attempt"],
@@ -1992,7 +2182,7 @@ class Reader(threading.Thread):
         return [self._bc_pool.submit(one, img, b) for img, b in crops]
 
     @staticmethod
-    def _collect_barcode(futs, wait_s):
+    def _collect_barcode(futs, wait_s, give_up=None):
         """The first valid barcode any search found, else an empty result."""
         t0 = time.time()
         pending = set(futs)
@@ -2008,6 +2198,8 @@ class Reader(threading.Thread):
                 if r.get("text"):
                     r["ms"] = int((time.time() - r.get("t0", t0)) * 1000)
                     return r
+            if give_up is not None and pending and give_up():
+                break
             time.sleep(0.003)
         return {"text": "", "rotate": 0, "ms": int((time.time() - t0) * 1000)}
 
@@ -2029,6 +2221,8 @@ class Reader(threading.Thread):
 
     def _process(self, job, full_look=False):
         t_look = time.time()
+        if not full_look:
+            self._look_t0 = t_look         # a repeat in full shares the first look's time
         if callable(job["jpg"]):                # a LazyJpeg: encoded here, off the capture thread
             job["jpg"] = job["jpg"]()
         self._passes = 0
@@ -2080,7 +2274,9 @@ class Reader(threading.Thread):
                         if win_r is None:
                             win_r = r
                         r = None
-                    if r is not None:
+                        if self._out_of_time(job["n"]):
+                            break
+                    if r is not None or self._out_of_time(job["n"]):
                         break
             # The whole pack, in every orientation: a carton lying sideways
             # prints its big words vertically and the detector only finds them
@@ -2104,6 +2300,8 @@ class Reader(threading.Thread):
                     if early and self._fields_complete(run, job["n"]):
                         self._stopped = self._stopped or "all fields read"
                         break                  # the other rotations would re-read the same words
+                    if self._out_of_time(job["n"]):
+                        break
                 best["all_lines"] = pooled
                 return best
             if early and r is not None and self._fields_complete(run, job["n"]):
@@ -2111,7 +2309,7 @@ class Reader(threading.Thread):
                 self._stopped = "all fields read in the code window"
             else:
                 full = read_box((px, py, pw, ph))
-            if max(pw, ph) > 1300 and not (early and self._stopped):
+            if max(pw, ph) > 1300 and not (early and self._stopped) and not self._out_of_time(job["n"]):
                 # A big pack box (or a bloated one) is downscaled so far that the
                 # words vanish: read it again in four overlapping tiles, in the
                 # orientation the whole-pack pass read best (a pack lies one
@@ -2120,7 +2318,7 @@ class Reader(threading.Thread):
                 tiles = []
                 for ix in (0, 1):
                     for iy in (0, 1):
-                        if early and self._stopped:
+                        if (early and self._stopped) or self._out_of_time(job["n"]):
                             break
                         tx = px + int(ix * pw * 0.42); ty = py + int(iy * ph * 0.42)
                         tiles.append(read_box((tx, ty, int(pw * 0.58), int(ph * 0.58)), rots=[best_rot["rot"]]))
@@ -2132,7 +2330,7 @@ class Reader(threading.Thread):
                     # best, so 20 px words become 40 px words for the detector.
                     for ix in range(3):
                         for iy in range(3):
-                            if early and self._stopped:
+                            if (early and self._stopped) or self._out_of_time(job["n"]):
                                 break
                             tx = px + int(ix * pw * 0.30); ty = py + int(iy * ph * 0.30)
                             tiles.append(read_box((tx, ty, int(pw * 0.40), int(ph * 0.40)), rots=[best_rot["rot"]]))
@@ -2140,7 +2338,7 @@ class Reader(threading.Thread):
                                 self._stopped = "all fields read"
                 extra = [l for t in tiles for l in (t.get("all_lines") or [])]
                 full["all_lines"] = list(full.get("all_lines") or []) + [l for l in extra if l not in (full.get("all_lines") or [])]
-                if not full["text"]:
+                if not full["text"] and tiles:
                     best = max(tiles, key=lambda t: (t.get("code_score", 0), t.get("conf", 0)))
                     if best["text"]:
                         full = dict(best, all_lines=full["all_lines"])
@@ -2203,7 +2401,8 @@ class Reader(threading.Thread):
         bc = {"text": bc_known, "rotate": 0, "ms": 0}
         exp_ean = catalogue_ean(run.get("product", ""), run.get("recipe", ""))
         if bc_futs:
-            bc = self._collect_barcode(bc_futs, (BARCODE_PACK_BUDGET_MS + BARCODE_FRAME_BUDGET_MS + 300) / 1000.0)
+            wait_s = (BARCODE_PACK_BUDGET_MS + BARCODE_FRAME_BUDGET_MS + 300) / 1000.0
+            bc = self._collect_barcode(bc_futs, wait_s, lambda: self._out_of_time(job["n"]))
         result["barcode"] = {"text": bc["text"], "format": "EAN-13" if bc["text"] else "",
                              "ms": bc["ms"]}
 
@@ -2345,7 +2544,8 @@ class Reader(threading.Thread):
                 dstate = "incomplete"
         result["verdict"], result["checks"] = judge(
             v, dstate, fields, bc["text"], exp_ean, b_run["name"] if b_run else "")
-        if self._stopped and not full_look and result["checks"]["details"]["state"] != "ok":
+        if self._stopped and not full_look and result["checks"]["details"]["state"] != "ok" \
+                and not self._out_of_time(job["n"]):
             # Stopped early but the label details did not come out clean: never
             # decide a FAIL on a shortened look - read the pack in full instead.
             print("[reader] pack %d: stopped early (%s) but details %s - reading in full" % (
@@ -2373,18 +2573,19 @@ class Reader(threading.Thread):
                     self.thumbs[job["n"]] = thumb
                     while len(self.thumbs) > 3:
                         self.thumbs.popitem(last=False)
+            reported = self._first_report(job["n"], rank(result))
+            if reported:
                 v = result.get("verdict") or {}
                 entry = {"n": job["n"], "text": (v.get("text") or text).replace("\n", "  ") if (v.get("text") or text) else "",
                          "ok": (v.get("state") == "pass") if v else ((result["match"]["ok"] if result["match"]["checked"] else None) if text else False),
                          "batch": v.get("batch", ""),
                          "conf": r["conf"], "at": result["at"]}
-                if self.log and self.log[-1]["n"] == job["n"]:
-                    self.log[-1] = entry
-                else:
-                    self.log.append(entry)
+                self._log_entry(entry)
             publish = better
-            if publish:
-                self._report_accepted(result, run, job["at"])
+        if reported:
+            # also for a pack that is no longer the newest: it takes no panel
+            # space, but its result must not be missing from the report
+            self._report_accepted(result, run, job["at"])
 
         if DEBUG_ON and publish:
             self._debug_save(job["n"], dev if dev is not None else frame, (px, py, pw, ph), r, thumb, raw=job["jpg"])
@@ -2448,6 +2649,7 @@ class Reader(threading.Thread):
             # invents a gum, nothing ever hides a real one.
             prev = cur.get("count") or {}
             stale = (cur.get("n") or 0) > job["n"]
+            reported = self._first_report(job["n"], (r["pockets"], -r["count"]))
             better = (not stale) and ((not same_pack) or (r["pockets"], -r["count"]) > (prev.get("pockets", -1), -prev.get("count", 99)))
             if better:
                 self.current = result
@@ -2455,13 +2657,10 @@ class Reader(threading.Thread):
                     self.thumbs[job["n"]] = thumb
                     while len(self.thumbs) > 3:
                         self.thumbs.popitem(last=False)
-                entry = {"n": job["n"], "text": text, "ok": ok, "batch": "%d pieces" % r["count"],
-                         "conf": result["conf"], "at": result["at"]}
-                if self.log and self.log[-1]["n"] == job["n"]:
-                    self.log[-1] = entry
-                else:
-                    self.log.append(entry)
-        if better:
+            if reported:
+                self._log_entry({"n": job["n"], "text": text, "ok": ok, "batch": "%d pieces" % r["count"],
+                                 "conf": result["conf"], "at": result["at"]})
+        if reported:
             self._report_accepted(result, run, job["at"])
         if DEBUG_ON and better:
             self._debug_save(job["n"], frame, pack, {"box": r.get("box"), "text": text}, thumb, raw=job["jpg"])
@@ -2543,6 +2742,10 @@ class Reader(threading.Thread):
 
 # ------------------------------------------------------------------- service
 class Service:
+    exit_sensor = None
+    zone = None
+    view_free = True                   # the view was empty since the last pack, or that pack has left
+    claimed = None                     # the pack last started, until the view is free again
     inside_frames = INSIDE_FRAMES      # raised for a faster camera (see _supervise)
 
     def __init__(self):
@@ -2551,12 +2754,12 @@ class Service:
         self.counter = ProductCounter(self.gate, enter=th["enter"], leave=th["leave"])
         self.run = RunState(RUN_FILE)
         self.proximity = ProximitySensor()
-        self.sensor_pending = False
-        self.sensor_pending_at = 0.0
-        self.sensor_sequence = 0
-        # In the new sensor-trigger mode the camera still runs continuously,
-        # but the sensor is the event that authorises an inspection. The old
-        # camera-only callback remains the default when the feature is OFF.
+        self.exit_sensor = ProximitySensor(pin=EXIT_PIN, active_low=EXIT_ACTIVE_LOW,
+                                           enabled=PROXIMITY_TRIGGER and EXIT_TRIGGER, name="exit")
+        self.zone = PouchZone(self.exit_sensor.available)
+        # Sensor mode: the entry sensor announces a pouch, the camera confirms
+        # it and reads it, the exit sensor says it has left. Camera-only
+        # counting stays the default, and is used when the entry pin fails.
         self.sensor_trigger_enabled = self.proximity.enabled and self.proximity.available
         self.counter.on_count = None if self.sensor_trigger_enabled else self.run.bump
         self.reader = Reader(self.run)
@@ -2624,6 +2827,8 @@ class Service:
             cam.join(timeout=4.0)
         self.reader.close()
         self.proximity.close()
+        if self.exit_sensor is not None:
+            self.exit_sensor.close()
         try:
             self.motor.close()
         except Exception as exc:
@@ -3184,7 +3389,7 @@ class Service:
             if new:
                 self.reader.clear()
                 self.reader.rotate_hint = rotate
-                self.transit = None
+                self.reset_tracking()
             self._ensure_reports_batch(snap)
             # Conveyor last: a refused or failed start leaves the inspection run
             # exactly as it was before motor control existed. The belt is only
@@ -3249,6 +3454,91 @@ class Service:
         s["last_request"] = getattr(self, "motor_last_request", None)
         return s
 
+    # -- pouch sensors -------------------------------------------------------
+    def reset_tracking(self):
+        """Pack numbers restart: forget the pack being watched and the pouches in the zone."""
+        self.transit = None
+        self.claimed = None
+        self.zone = PouchZone(self.exit_sensor is not None and self.exit_sensor.available)
+
+    def _sensor_events(self, now):
+        """Apply every sensor edge since the last frame, in the order they happened."""
+        events = [(t, "entry", on) for t, on in self.proximity.update()["events"]]
+        if self.exit_sensor is not None:
+            events += [(t, "exit", on) for t, on in self.exit_sensor.update()["events"]]
+        if not self.run.snapshot()["active"]:
+            if self.zone.items:
+                self.reset_tracking()
+            return
+        for t, which, on in sorted(events):
+            if which == "entry" and on:
+                self.zone.enter(t)
+            elif which == "exit" and not on:
+                gone = self.zone.leave()
+                if gone is None:
+                    continue
+                if gone["n"] is None:
+                    print("[proximity] WARNING: a pouch passed both sensors but the camera never saw it", flush=True)
+                elif self.transit is not None and self.transit["n"] == gone["n"]:
+                    self.transit["left"] = True
+        self.zone.expire(now)
+
+    def _sensor_work(self, jpg, work, now, counted, full):
+        """
+        Sensor mode, one frame. A pack starts when it reaches the camera gate,
+        or as soon as it is in view if the entry sensor announced it and the
+        view was free. The end is the same as in camera mode (gate clear), or
+        the exit sensor, whichever comes first.
+        """
+        _in_gate, _armed, track, _seq = self.counter.snapshot()
+        if track is None:
+            self.view_free, self.claimed = True, None
+        tr = self.transit
+        if tr is not None and tr.get("left"):
+            self._finish_transit(now)
+            self.view_free, self.claimed = True, None
+            tr = None
+        # The gate edge of a pack that was already started when it came into view.
+        same = counted and self.claimed is not None and not self.claimed.get("gated")
+        start = ((counted and not same)
+                 or (tr is None and self.view_free and track is not None and self.zone.waiting() > 0))
+        if same:
+            self.claimed["gated"] = True
+        if start:
+            if tr is not None:
+                self._finish_transit(now)
+            self.run.bump(now)
+        self._watch_transit(jpg, work, now, start, full)
+        if start and self.run.snapshot()["active"]:
+            n = self.run.snapshot()["count"]
+            announced = self.zone.confirm(n, now)
+            self.view_free = False
+            if self.transit is not None and self.transit["n"] == n:
+                self.transit["gated"] = bool(counted)
+                self.claimed = self.transit
+            print("[proximity] pack %d in view, %s" % (
+                n, "announced by the entry sensor" if announced else "NO entry signal: inspected on the camera alone"),
+                flush=True)
+
+    def _sensor_status(self):
+        z = self.zone
+        d = z.status() if z is not None else {}
+        warn = []
+        for s in (self.proximity, self.exit_sensor):
+            if s is None or not s.enabled:
+                continue
+            if not s.available or s.last_error:
+                warn.append("%s sensor (pin %d) not working: %s" % (s.name, s.pin, s.last_error or "not available"))
+            elif s.detected and time.time() - s.since > SENSOR_STUCK_SECONDS:
+                warn.append("%s sensor (pin %d) has seen a pouch for %d s: belt stopped, or check the wiring" % (
+                    s.name, s.pin, time.time() - s.since))
+            if d.get(s.name + "_faulty"):
+                warn.append("%s sensor (pin %d) missed the last pouches: check it" % (s.name, s.pin))
+        if d.get("uninspected"):
+            warn.append("%d pouches passed both sensors without being inspected (too close together?)" % d["uninspected"])
+        d["warnings"] = warn
+        return d
+
     # -- camera --------------------------------------------------------------
     def _on_frame(self, jpg, now):
         """CPU capture path: decode the work image here."""
@@ -3259,18 +3549,12 @@ class Service:
         Both capture paths end here: a grey work image plus the raw JPEG it came
         from and, on the hardware path, the decoder's full-size frame (`full`).
 
-        Camera frames are still analysed continuously. When the optional sensor
-        trigger is enabled, its rising edge creates an inspection request; the
-        first useful camera track then starts the existing OCR/transit pipeline.
-        The original camera-only counting path is untouched when the trigger is
-        disabled (the default).
+        Every frame is analysed in both modes. With the sensors on, their edges
+        are applied first and _sensor_work() decides when a pack starts; the
+        camera-only path below is unchanged.
         """
-        sensor_event = self.proximity.update()
-        if self.sensor_trigger_enabled and sensor_event["rising"]:
-            if self.run.snapshot()["active"]:
-                self.sensor_pending = True
-                self.sensor_pending_at = now
-                print("[proximity] product detected -> waiting for camera view", flush=True)
+        if self.sensor_trigger_enabled:
+            self._sensor_events(now)
 
         was_learning = self.counter.learning()
         counted = self.counter.feed(work, now)
@@ -3282,7 +3566,8 @@ class Service:
         # in the gate or a pack is being watched (and during a focus sweep).
         cam = self.cam
         if cam is not None and hasattr(cam, "want_full"):
-            cam.want_full(self.counter.snapshot()[0] or self.transit is not None or self.focusing)
+            cam.want_full(self.counter.snapshot()[0] or self.transit is not None or self.focusing
+                          or (self.sensor_trigger_enabled and self.zone.waiting() > 0))
         if cam is not None and hasattr(cam, "ae_hold"):
             # light adaptation meters the empty belt only, never a pack
             snap = self.counter.snapshot()
@@ -3297,24 +3582,7 @@ class Service:
             return
 
         if self.sensor_trigger_enabled:
-            # Do not use the camera's presence threshold as the count trigger.
-            # ProductCounter.feed() still runs because its track/sharpness data
-            # are needed by the existing camera/OCR code. Its count callback is
-            # disabled above in sensor mode, so no duplicate run count occurs.
-            if self.sensor_pending:
-                _in_gate, _armed, track, _seq = self.counter.snapshot()
-                if track is not None and self.transit is None:
-                    self.run.bump(now)
-                    self.sensor_sequence += 1
-                    self.sensor_pending = False
-                    print("[proximity] camera confirmed product -> inspection #%d" %
-                          self.run.snapshot()["count"], flush=True)
-                    self._watch_transit(jpg, work, now, True, full)
-                elif now - self.sensor_pending_at > PROXIMITY_PENDING_SECONDS:
-                    print("[proximity] trigger expired before product entered camera view", flush=True)
-                    self.sensor_pending = False
-            else:
-                self._watch_transit(jpg, work, now, False, full)
+            self._sensor_work(jpg, work, now, counted, full)
             return
 
         # Original behaviour: camera presence itself is the count trigger.
@@ -3342,6 +3610,7 @@ class Service:
         if tr is None:
             return
 
+        tr["gated"] = tr.get("gated", False) or in_gate
         gpu = self.reader.gpu is not None
         max_attempts = GPU_ATTEMPTS if gpu else 2
         if track is not None:
@@ -3387,20 +3656,25 @@ class Service:
                 tr["best_score"] = max(tr["best_score"], score)
                 self._fire(tr, tr["fired"] + 1, now)
 
+        # A sensor-announced pack is watched from the moment it is in view, so an
+        # empty gate only means "gone" once the pack has been in the gate.
+        cleared = armed and not in_gate and (tr["gated"] or not self.sensor_trigger_enabled)
+        if cleared or now - tr["started"] > TRANSIT_MAX_SECONDS:
+            self._finish_transit(now)
+
+    def _finish_transit(self, now):
+        """The pack is gone (or parked): a last look if a sharper frame turned up."""
+        tr, self.transit = self.transit, None
+        if tr is None:
+            return
+        max_attempts = GPU_ATTEMPTS if self.reader.gpu is not None else 2
+        if tr["best"] is not None and tr["fired"] < max_attempts and (
+                tr["fired"] == 0 or tr["best_score"] > tr["fired_score"] * 1.05):
+            self._fire(tr, tr["fired"] + 1, now)
+        elif tr["fired"] == 0:
+            self.reader.report_unread(tr["n"], "not read: no usable picture", now)
         if self.sensor_trigger_enabled:
-            # The sensor is upstream of the camera, so its LOW/falling edge can
-            # happen before the pack leaves the camera view. Do not use the old
-            # gate-clear rule here; let the existing transit timeout handle the
-            # final read while the product is still visible.
-            cleared = False
-        else:
-            cleared = armed and not in_gate
-        timed_out = now - tr["started"] > TRANSIT_MAX_SECONDS
-        if cleared or timed_out:
-            if tr["best"] is not None and tr["fired"] < max_attempts and (
-                    tr["fired"] == 0 or tr["best_score"] > tr["fired_score"] * 1.05):
-                self._fire(tr, tr["fired"] + 1, now)
-            self.transit = None
+            self.zone.done(tr["n"])
 
     def _fire(self, tr, attempt, now):
         jpg, full, track, sharp = tr["best"]
@@ -3481,7 +3755,9 @@ class Service:
             "stream_fps": STREAM_FPS,
             "proximity": self.proximity.status(),
             "proximity_trigger": self.sensor_trigger_enabled,
-            "proximity_pending": self.sensor_pending,
+            "proximity_pending": self.sensor_trigger_enabled and self.zone.waiting() > 0,
+            "proximity_exit": self.exit_sensor.status() if self.exit_sensor is not None else None,
+            "sensors": self._sensor_status(),
             "motor": self._motor_status(),
             "now": time.time(),
         }
@@ -3781,7 +4057,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"ok": True, "run": run, "motor": svc.motor_last_request})
         elif path == "/run/reset":
             svc.reader.clear()
-            svc.transit = None
+            svc.reset_tracking()
             self._json({"ok": True, "run": svc.run.reset()})
 
         elif path == "/motor/status":

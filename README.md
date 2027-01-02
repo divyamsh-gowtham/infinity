@@ -89,6 +89,33 @@ service restart does not lose the tally; reopening the run screen for the same
 job attaches to it rather than resetting. `python3 tests_counter.py` checks
 the counting rules on a simulated belt.
 
+**Pouch sensors (optional, off by default).** Two sensors can work with the
+camera: entry on header pin 15, exit on header pin 7 (physical numbers). The
+entry sensor announces a pouch, the camera confirms and reads it, and the
+pouch's inspection ends when the gate clears or the exit sensor clears,
+whichever is first. A pouch the camera sees without an entry signal is still
+counted and inspected, so a dead sensor lets nothing through; it raises a
+warning in `/status` under `sensors.warnings`, where `sensors.inside` is the
+number of pouches between the sensors. The pins are only ever read.
+
+```
+PROINSPECT_PROXIMITY_TRIGGER=1        entry sensor on
+PROINSPECT_PROXIMITY_ACTIVE_LOW=1     LOW = pouch (both sensors)
+PROINSPECT_EXIT_TRIGGER=1             exit sensor on too (needs the entry sensor)
+PROINSPECT_PROXIMITY_PIN=15  PROINSPECT_EXIT_PIN=7
+PROINSPECT_PROXIMITY_PENDING_SECONDS=3   a little above the travel time entry -> camera
+PROINSPECT_ZONE_SECONDS=15               longest time entry -> exit
+```
+
+Do not run `gpio_test.py` with a sensor wired: it drives pin 15 as an output.
+`python3 tests_two_sensors.py` checks all of this on a simulated belt.
+
+**Every counted pack gets a result.** A read that ends after the next pack has
+arrived still goes into the report, and a pack that could not be read is
+recorded as a FAIL with the reason. While a newer pack waits, a look starts no
+further pass after `PROINSPECT_LOOK_SECONDS` (0.7; 0 = no limit) and is judged
+on what it has read, so a missing field is a FAIL.
+
 **How the code is read.** When a pack is counted the capture thread keeps the
 sharpest frame in which the pack is wholly in view, and hands it to a reader
 thread as soon as it has two such frames - so the read lands while the pack is

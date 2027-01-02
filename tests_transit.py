@@ -77,9 +77,6 @@ svc.reader.start()
 svc.transit = None
 svc.proximity = cs.ProximitySensor()
 svc.sensor_trigger_enabled = False
-svc.sensor_pending = False
-svc.sensor_pending_at = 0.0
-svc.sensor_sequence = 0
 svc.cam = None
 svc.cam_lock = __import__("threading").Lock()
 svc.run.start("PRD-1002", "RCP-1201", expected=CODE)

@@ -241,7 +241,6 @@ svc.reader.gpu = object()               # "a GPU reader is present" for the atte
 svc.transit = None
 svc.proximity = cs.ProximitySensor()
 svc.sensor_trigger_enabled = False
-svc.sensor_pending = svc.sensor_pending_at = svc.sensor_sequence = 0
 svc.cam = None
 svc.cam_lock = threading.Lock()
 svc.focusing = False
@@ -333,7 +332,7 @@ class Sensor:
         self.enabled = self.available = True
 
     def update(self):
-        r = {"detected": self.edge, "rising": self.edge, "falling": False}
+        r = {"detected": self.edge, "events": [(t, True)] if self.edge else []}
         self.edge = False
         return r
 
@@ -351,8 +350,7 @@ fired3 = []
 svc3.reader.submit = lambda n, a, j, t, s, nv12=None: fired3.append((n, a))
 svc3.proximity = Sensor()
 svc3.sensor_trigger_enabled = True
-svc3.sensor_pending = False
-svc3.sensor_pending_at = 0.0
+svc3.zone = cs.PouchZone()
 svc3.transit = None
 svc3.cam = None
 svc3.counter.start_learning()
