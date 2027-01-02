@@ -13,8 +13,7 @@ What must hold:
   5. an empty belt fires nothing, keeps the full-frame valve shut and the
      reader idle;
   6. an undecodable frame is reported as an error and the reader thread lives;
-  7. the sensor-triggered inspection path counts once and starts a transit;
-  8. engines and the reader release their memory on close, twice is fine.
+  7. engines and the reader release their memory on close, twice is fine.
 
 Run:  python3 tests_pipeline.py
 """
@@ -239,9 +238,6 @@ svc.counter.on_count = svc.run.bump
 svc.reader = cs.Reader(run)
 svc.reader.gpu = object()               # "a GPU reader is present" for the attempt rules
 svc.transit = None
-svc.proximity = cs.ProximitySensor()
-svc.sensor_trigger_enabled = False
-svc.sensor_pending = svc.sensor_pending_at = svc.sensor_sequence = 0
 svc.cam = None
 svc.cam_lock = threading.Lock()
 svc.focusing = False
@@ -326,51 +322,7 @@ rd.submit(8, 1, jpg, track, 1.0)
 o = wait_done(rd, 8)
 check("reader reads the next pack after the bad frame", o.get("n") == 8 and bool(o.get("text")), "text %r" % o.get("text"))
 
-# 7. sensor-triggered inspection --------------------------------------------
-class Sensor:
-    def __init__(self):
-        self.edge = False
-        self.enabled = self.available = True
-
-    def update(self):
-        r = {"detected": self.edge, "rising": self.edge, "falling": False}
-        self.edge = False
-        return r
-
-    def status(self):
-        return {"enabled": True}
-
-
-svc3 = cs.Service.__new__(cs.Service)
-svc3.__dict__.update({k: v for k, v in svc.__dict__.items()})
-svc3.counter = cs.ProductCounter(svc.gate)
-svc3.counter.on_count = None            # sensor mode: the camera does not count
-svc3.reader = cs.Reader(run)
-svc3.reader.gpu = None
-fired3 = []
-svc3.reader.submit = lambda n, a, j, t, s, nv12=None: fired3.append((n, a))
-svc3.proximity = Sensor()
-svc3.sensor_trigger_enabled = True
-svc3.sensor_pending = False
-svc3.sensor_pending_at = 0.0
-svc3.transit = None
-svc3.cam = None
-svc3.counter.start_learning()
-for _ in range(cs.LEARN_FRAMES + 1):
-    svc3._on_work(work_belt, b"jpg", time.time())
-n0 = run.snapshot()["count"]
-svc3.proximity.edge = True
-t = time.time()
-svc3._on_work(work_belt, b"jpg", t)                          # edge while the belt is still empty
-for i in range(30):
-    svc3._on_work(pack_work(60 + i * 6), b"jpg", t + 0.05 * (i + 1))
-for i in range(10):
-    svc3._on_work(work_belt, b"jpg", t + 0.05 * (31 + i))
-check("sensor edge + camera view -> one count, one first look",
-      run.snapshot()["count"] == n0 + 1 and fired3 and fired3[0] == (n0 + 1, 1) and len(set(fired3)) == len(fired3),
-      "count +%d fired %s" % (run.snapshot()["count"] - n0, fired3))
-
-# 8. cleanup ------------------------------------------------------------------
+# 7. cleanup ------------------------------------------------------------------
 if ENGINES:
     e = gpu.TRTEngine(cs.HERE / "models" / "ppocr_rec.engine")
     had = bool(e.hostmem) or bool(e.devmem)

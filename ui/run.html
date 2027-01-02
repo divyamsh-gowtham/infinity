@@ -512,6 +512,7 @@
     setHTML($('countSub'), sub);
     setText($('elapsed'), run.active ? 'running ' + fmtDur(run.elapsed || 0) : 'stopped');
     setText($('rate'), run.active ? (run.per_min || 0) + ' / min' : '—');
+    ocrFinal = s.ocr_final !== false;
     renderOcr(s.ocr || {}, s.ocr_log || [], run);
 
     // Conveyor drive. A service without the motor key predates motor control:
@@ -608,16 +609,22 @@
 
   // ---- the read ------------------------------------------------------------
   var ocrShownN = -1, ocrShownState = '', ocrLogKey = '', expShown = null;
+  var ocrFinal = true;     // false while more looks at this pack may still change the verdict
   function renderOcr(o, log, run){
     var exp = run.expected || '';
     if (exp !== expShown) { expShown = exp; $('ocrExp').textContent = exp || 'no sample in the recipe'; }
-    var key = (o.state || 'idle') + ':' + (o.n || 0) + ':' + (o.attempt || 0) + ':' + (o.code_score || 0) + ':' + (o.conf || 0);
+    var key = (ocrFinal ? 'F' : 'P') + (o.state || 'idle') + ':' + (o.n || 0) + ':' + (o.attempt || 0) + ':' + (o.code_score || 0) + ':' + (o.conf || 0);
     if (key !== ocrShownState) {
       ocrShownState = key;
       var pill = $('ocrPill'), txt = $('ocrText'), th = $('ocrThumb'), meta = $('ocrMeta');
       if (o.state === 'reading') {
         pill.textContent = 'reading #' + o.n + '…'; pill.className = 'pill big warn';
         if (o.n !== ocrShownN) { txt.textContent = 'Reading pack #' + o.n + '…'; txt.className = 'read wait'; meta.textContent = ''; renderChecks(null); }
+      } else if (o.state === 'done' && !ocrFinal && (o.verdict || {}).state !== 'pass') {
+        // Not the last look at this pack yet: a FAIL now may be replaced by a better read.
+        pill.textContent = 'reading #' + o.n + '…'; pill.className = 'pill big warn';
+        txt.textContent = 'Reading pack #' + o.n + '…'; txt.className = 'read wait';
+        document.body.className = ''; $('verdict').firstChild.nodeValue = '\u2014'; setText($('verdictSub'), '');
       } else if (o.state === 'done') {
         var m = o.match || {}, has = !!(o.text && o.text.trim()), v = o.verdict || {};
         if (v.headline) {

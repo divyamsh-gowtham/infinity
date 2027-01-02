@@ -12,8 +12,9 @@ from reports_db import ReportsDB
 class ReportsIntegration:
     """Manage one active Reports batch and accepted pack results."""
 
-    def __init__(self, database_path):
-        self.db = ReportsDB(database_path)
+    def __init__(self, database_path, db=None):
+        # db: any object with ReportsDB's write interface (e.g. the Pi-backed one).
+        self.db = db if db is not None else ReportsDB(database_path)
         self._lock = threading.RLock()
         self._batch_id = None
         self._product_id = None
@@ -107,6 +108,14 @@ class ReportsIntegration:
                 duration_ms=duration_ms,
                 image_path=image_path,
             )
+
+    def fill_unread(self, count, at=None):
+        """Mark packs counted but never read in the active batch as 'not read'."""
+        with self._lock:
+            self._require_initialized()
+            if self._batch_id is None or not count:
+                return 0
+            return self.db.fill_unread(self._batch_id, int(count), at)
 
     def close_batch(self, actor_id="", ended_at=None):
         with self._lock:

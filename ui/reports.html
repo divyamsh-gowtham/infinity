@@ -39,7 +39,27 @@
 .rhint{font-size:11px;color:var(--ink-dim);margin:13px 2px}
 @media(max-width:900px){.rsummary{grid-template-columns:repeat(2,minmax(0,1fr))}.rfilters{grid-template-columns:repeat(3,minmax(0,1fr))}}
 @media(max-width:560px){.reports-work{padding:15px}.rfilters{grid-template-columns:repeat(2,minmax(0,1fr))}.report-actions{margin-left:0}.report-head h1{font-size:22px}}
-@media print{.topbar,.botbar,.report-actions,.rfilters,.rhint{display:none!important}.reports-work{overflow:visible;padding:0}.rcard,.rpanel{box-shadow:none;break-inside:avoid}body{background:white}}
+.rbtn.danger{color:#AE2A1F;border-color:#E3B7B1}
+.rbtn.danger:disabled{opacity:.4;cursor:not-allowed}
+.rbtn.sm{padding:5px 12px;font-size:12px}
+.rmodal{position:fixed;inset:0;z-index:50;background:rgba(15,30,41,.55);display:none;align-items:flex-start;justify-content:center;padding:6px}
+.rmodal.on{display:flex}
+.rbox{background:#fff;border-radius:12px;padding:12px 16px;width:min(620px,100%);max-height:100%;overflow:auto;box-shadow:0 12px 40px rgba(0,0,0,.3);user-select:text}
+.rbox h3{margin:0 0 6px;font-size:18px}
+.rbox p{margin:0 0 14px;color:#51606b;font-size:13px;line-height:1.4}
+.rbox input{width:100%;padding:8px 12px;font-size:16px;border:1px solid #C5D2CB;border-radius:8px;margin-bottom:6px}
+.rbox input:focus{outline:2px solid var(--live);border-color:var(--live)}
+.rbox h3{font-size:16px}.rbox p{margin-bottom:8px;font-size:12px}
+.osk{margin:6px 0 8px;user-select:none;-webkit-user-select:none}
+.osk .kr{display:flex;gap:4px;margin-bottom:4px}
+.osk button{flex:1;min-width:0;height:38px;border:1px solid #C5D2CB;border-radius:7px;background:#F3F7F5;font:inherit;font-size:16px;cursor:pointer;padding:0;touch-action:manipulation}
+.osk button:active{background:#D8E6DF}
+.osk button.fn{flex:1.5;background:#E4ECE8;font-size:13px}
+.osk button.fn.on{background:var(--live);color:#fff;border-color:var(--live)}
+.osk button.sp{flex:5}
+.rbox .err{color:#AE2A1F;min-height:18px;font-size:13px;margin-bottom:8px}
+.rbox .btns{display:flex;gap:10px;justify-content:flex-end}
+@media print{.rcol-act,.rcol-act *{display:none!important}.topbar,.botbar,.report-actions,.rfilters,.rhint{display:none!important}.reports-work{overflow:visible;padding:0}.rcard,.rpanel{box-shadow:none;break-inside:avoid}body{background:white}}
 </style>
 </head>
 <body>
@@ -56,6 +76,7 @@
     <div><h1>Inspection reports</h1><p>Production batches, pack outcomes and inspection history.</p></div>
     <div class="report-actions">
       <button class="rbtn" id="clearFilters" type="button">Clear filters</button>
+      <button class="rbtn" id="chgPw" type="button">Password</button>
       <button class="rbtn" id="exportCsv" type="button" disabled>Export CSV</button>
       <button class="rbtn primary" id="printReport" type="button">Print report</button>
     </div>
@@ -65,7 +86,8 @@
     <article class="rcard"><div class="rlabel">Inspected packs</div><div class="rvalue" id="total">—</div><div class="rnote">Stored batch history</div></article>
     <article class="rcard"><div class="rlabel">Passed</div><div class="rvalue" id="passed">—</div><div class="rnote">Recorded inspection results</div></article>
     <article class="rcard"><div class="rlabel">Failed</div><div class="rvalue" id="failed">—</div><div class="rnote">Evidence-based results only</div></article>
-    <article class="rcard"><div class="rlabel">Yield</div><div class="rvalue" id="yield">—</div><div class="rnote">Passed packs divided by inspected packs</div></article>
+    <article class="rcard"><div class="rlabel">Not read</div><div class="rvalue" id="notread">—</div><div class="rnote">Counted by the camera, no result</div></article>
+    <article class="rcard"><div class="rlabel">Yield</div><div class="rvalue" id="yield">—</div><div class="rnote">Passed packs divided by all packs counted</div></article>
   </section>
 
   <section class="rpanel rfilters" aria-label="Report filters">
@@ -82,13 +104,27 @@
     <div class="rtable-head"><h2>Batch history</h2><span id="rowCount">0 records</span></div>
     <div class="rtable-wrap">
       <table class="rtable">
-        <thead><tr><th>Batch number</th><th>Product</th><th>Recipe</th><th>Operator</th><th>Started</th><th>Packs</th><th>Passed</th><th>Failed</th><th>Status</th></tr></thead>
-        <tbody id="batchRows"><tr><td class="empty" colspan="9">No batch records have been loaded.</td></tr></tbody>
+        <thead><tr><th>Batch number</th><th>Product</th><th>Recipe</th><th>Operator</th><th>Started</th><th>Packs</th><th>Passed</th><th>Failed</th><th>Not read</th><th>Status</th><th class="rcol-act">Actions</th></tr></thead>
+        <tbody id="batchRows"><tr><td class="empty" colspan="11">No batch records have been loaded.</td></tr></tbody>
       </table>
     </div>
   </section>
   <p class="rhint" id="reportMessage" role="status">Loading batch history…</p>
 </main>
+
+<div class="rmodal" id="pwModal" role="dialog" aria-modal="true">
+  <div class="rbox">
+    <h3 id="pwTitle">Admin password</h3>
+    <p id="pwText"></p>
+    <input id="pwOld" type="password" autocomplete="off" placeholder="Current password" style="display:none">
+    <input id="pwIn" type="password" autocomplete="off" placeholder="Password">
+    <input id="pwIn2" type="password" autocomplete="off" placeholder="Repeat new password" style="display:none">
+    <div class="err" id="pwErr"></div>
+    <div class="osk" id="osk" aria-label="On-screen keyboard"></div>
+    <div class="btns"><button class="rbtn" id="pwCancel" type="button">Cancel</button><button class="rbtn danger" id="pwOk" type="button">OK</button></div>
+  </div>
+</div>
+
 
 <footer class="botbar"><span class="st warn"><span class="d"></span>Reports</span><span class="spacer"></span><span class="by">ProInspect Systems</span></footer>
 <script>
@@ -120,11 +156,13 @@
     document.getElementById('total').textContent = rows.length ? total : '—';
     document.getElementById('passed').textContent = rows.length ? passed : '—';
     document.getElementById('failed').textContent = rows.length ? failed : '—';
+    var notread = visible.reduce(function (n, r) { return n + Number(r.not_read || 0); }, 0);
+    document.getElementById('notread').textContent = rows.length ? notread : '—';
     document.getElementById('yield').textContent = total ? (100 * passed / total).toFixed(1) + '%' : '—';
     document.getElementById('rowCount').textContent = visible.length + ' records';
     var tbody = document.getElementById('batchRows');
     if (!visible.length) {
-      tbody.innerHTML = '<tr><td class="empty" colspan="9">' +
+      tbody.innerHTML = '<tr><td class="empty" colspan="11">' +
         (rows.length ? 'No batches match these filters.' : 'No batch records have been loaded.') +
         '</td></tr>';
     } else {
@@ -133,11 +171,17 @@
         var tr = document.createElement('tr');
         [r.physical_batch_number, r.product_id, r.recipe_id, r.operator_id,
          r.started_at ? new Date(r.started_at * 1000).toLocaleString() : '',
-         r.inspected_packs, r.passed, r.failed, r.status].forEach(function (v) {
+         r.inspected_packs, r.passed, r.failed, r.not_read || 0, r.status].forEach(function (v) {
           var td = document.createElement('td');
           td.textContent = v == null ? '' : String(v);
           tr.appendChild(td);
         });
+        var act = document.createElement('td'); act.className = 'rcol-act';
+        var del = document.createElement('button');
+        del.type = 'button'; del.className = 'rbtn danger sm'; del.textContent = 'Delete';
+        if (r.status === 'active') { del.disabled = true; del.title = 'Stop the run before deleting this batch'; }
+        del.addEventListener('click', function () { askDelete(r); });
+        act.appendChild(del); tr.appendChild(act);
         tbody.appendChild(tr);
       });
     }
@@ -153,7 +197,7 @@
   document.getElementById('exportCsv').addEventListener('click', function () {
     var visible = filteredRows();
     if (!visible.length) return;
-    var columns = ['physical_batch_number', 'product_id', 'recipe_id', 'operator_id', 'started_at', 'inspected_packs', 'passed', 'failed', 'status'];
+    var columns = ['physical_batch_number', 'product_id', 'recipe_id', 'operator_id', 'started_at', 'inspected_packs', 'passed', 'failed', 'not_read', 'status'];
     function csvCell(v) {
       var s = v == null ? '' : String(v);
       return '"' + s.replace(/"/g, '""') + '"';
@@ -165,6 +209,102 @@
     var a = document.createElement('a');
     a.href = url; a.download = 'proinspect-reports.csv'; a.click();
     URL.revokeObjectURL(url);
+  });
+  // ---- password-protected delete -------------------------------------------
+  function $(id) { return document.getElementById(id); }
+  var modal = $('pwModal'), mode = null, pending = null;
+  function post(url, body) {
+    return fetch(url, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)})
+      .then(function (r) { return r.json().catch(function () { return {ok: false, error: 'Bad response'}; }); });
+  }
+  function openModal(m, title, text) {
+    mode = m; $('pwTitle').textContent = title; $('pwText').textContent = text;
+    $('pwOld').style.display = m === 'change' ? 'block' : 'none';
+    $('pwIn2').style.display = (m === 'set' || m === 'change') ? 'block' : 'none';
+    $('pwIn').placeholder = (m === 'set' || m === 'change') ? 'New password (min 4 characters)' : 'Admin password';
+    $('pwOk').textContent = m === 'delete' ? 'Delete' : 'Save';
+    $('pwOk').className = 'rbtn ' + (m === 'delete' ? 'danger' : 'primary');
+    ['pwOld', 'pwIn', 'pwIn2'].forEach(function (i) { $(i).value = ''; });
+    $('pwErr').textContent = ''; modal.classList.add('on');
+    setTimeout(function () { (m === 'change' ? $('pwOld') : $('pwIn')).focus(); }, 50);
+  }
+  function closeModal() { modal.classList.remove('on'); pending = null; }
+  function askDelete(r) {
+    pending = r;
+    var name = (r.physical_batch_number || r.id) + ' (' + (r.inspected_packs || 0) + ' packs)';
+    fetch('/api/reports/auth_status', {cache: 'no-store'}).then(function (x) { return x.json(); }).then(function (a) {
+      if (a && a.has_password) openModal('delete', 'Delete batch?', 'Batch ' + name + ' and all its pack results will be permanently deleted. Enter the admin password to confirm.');
+      else openModal('set', 'Set an admin password', 'No admin password is set yet. Choose one now; it will be required to delete reports. Then press Delete again.');
+    }).catch(function () { $('reportMessage').textContent = 'Could not reach the service.'; });
+  }
+  $('chgPw').addEventListener('click', function () {
+    fetch('/api/reports/auth_status', {cache: 'no-store'}).then(function (x) { return x.json(); }).then(function (a) {
+      if (a && a.has_password) openModal('change', 'Change admin password', 'Enter the current password, then the new one.');
+      else openModal('set', 'Set an admin password', 'Choose the password that will be required to delete reports.');
+    });
+  });
+  // ---- on-screen keyboard (the panel is touch-only) -------------------------
+  var oskTarget = null, shift = false, symbols = false;
+  var L1 = '1234567890'.split(''), L2 = 'qwertyuiop'.split(''), L3 = 'asdfghjkl'.split(''), L4 = 'zxcvbnm'.split('');
+  var S2 = '!@#$%^&*()'.split(''), S3 = '-_=+[]{};:'.split(''), S4 = '.,?/\\|~'.split('');
+  function oskType(ch) {
+    var el = oskTarget || $('pwIn'); if (!el || el.style.display === 'none') el = $('pwIn');
+    var a = el.selectionStart == null ? el.value.length : el.selectionStart, b = el.selectionEnd == null ? a : el.selectionEnd;
+    if (ch === '\b') { if (a === b && a > 0) a--; el.value = el.value.slice(0, a) + el.value.slice(b); b = a; }
+    else { el.value = el.value.slice(0, a) + ch + el.value.slice(b); a = b = a + ch.length; }
+    try { el.setSelectionRange(a, b); } catch (e) {}
+    el.focus();
+  }
+  function oskDraw() {
+    var o = $('osk'); o.replaceChildren();
+    function row(keys, extra) {
+      var r = document.createElement('div'); r.className = 'kr';
+      (extra && extra.pre ? [extra.pre] : []).concat(keys.map(function (k) { return {t: shift && !symbols ? k.toUpperCase() : k, k: shift && !symbols ? k.toUpperCase() : k}; }), extra && extra.post ? [extra.post] : []).forEach(function (d) {
+        var b = document.createElement('button'); b.type = 'button';
+        if (typeof d === 'string') d = {t: d, k: d};
+        b.textContent = d.t; if (d.cls) b.className = d.cls;
+        b.addEventListener('mousedown', function (e) { e.preventDefault(); });   // keep the field focused
+        b.addEventListener('click', function () { if (d.fn) d.fn(); else { oskType(d.k); if (shift && !symbols) { shift = false; oskDraw(); } } });
+        r.appendChild(b);
+      });
+      o.appendChild(r);
+    }
+    row(L1);
+    row(symbols ? S2 : L2); row(symbols ? S3 : L3);
+    row(symbols ? S4 : L4, {pre: {t: '\u21E7', cls: 'fn' + (shift ? ' on' : ''), fn: function () { shift = !shift; oskDraw(); }},
+                            post: {t: '\u232B', cls: 'fn', fn: function () { oskType('\b'); }}});
+    row([], {pre: {t: symbols ? 'ABC' : '#+=', cls: 'fn', fn: function () { symbols = !symbols; shift = false; oskDraw(); }},
+             post: {t: 'space', cls: 'sp', k: ' ', fn: function () { oskType(' '); }}});
+  }
+  ['pwOld', 'pwIn', 'pwIn2'].forEach(function (i) { $(i).addEventListener('focus', function () { oskTarget = $(i); }); $(i).setAttribute('inputmode', 'none'); });
+  oskDraw();
+  $('pwCancel').addEventListener('click', closeModal);
+  modal.addEventListener('click', function (e) { if (e.target === modal) closeModal(); });
+  ['pwOld', 'pwIn', 'pwIn2'].forEach(function (i) {
+    $(i).addEventListener('keydown', function (e) { if (e.key === 'Enter') $('pwOk').click(); });
+  });
+  $('pwOk').addEventListener('click', function () {
+    var err = $('pwErr'); err.textContent = '';
+    if (mode === 'delete') {
+      if (!$('pwIn').value) { err.textContent = 'Enter the password.'; return; }
+      post('/api/reports/delete', {batch_id: pending.id, password: $('pwIn').value}).then(function (d) {
+        if (d.ok) {
+          rows = rows.filter(function (x) { return x.id !== pending.id; });
+          closeModal(); refresh();
+          $('reportMessage').textContent = 'Batch deleted (' + d.packs + ' packs removed).';
+        } else { err.textContent = d.error || 'Could not delete.'; $('pwIn').value = ''; }
+      });
+    } else {
+      var a = $('pwIn').value, b = $('pwIn2').value;
+      if (a.length < 4) { err.textContent = 'Use at least 4 characters.'; return; }
+      if (a !== b) { err.textContent = 'The two new passwords differ.'; return; }
+      var req = mode === 'set' ? post('/api/reports/password/set', {new: a})
+                               : post('/api/reports/password/change', {old: $('pwOld').value, new: a});
+      req.then(function (d) {
+        if (d.ok) { closeModal(); $('reportMessage').textContent = 'Admin password saved.'; }
+        else err.textContent = d.error || 'Could not save.';
+      });
+    }
   });
   refresh();
 

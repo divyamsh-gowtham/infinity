@@ -4,8 +4,7 @@ ProInspect counter service.
 
 Watches the belt camera, counts every product that passes the gate, reads the
 batch code printed on it, and serves the live view plus one JSON status the
-run screen polls. Camera-only counting remains the default; an optional GPIO
-proximity trigger can authorize each inspection without changing the dashboard.
+run screen polls.
 
     /status                        everything the run screen shows, one JSON
     /stream.mjpg                   live MJPEG - UVC frames passed through untouched
@@ -58,12 +57,6 @@ except Exception as _motor_exc:    # the counter must come up without it
     motor_control = None
     print("[counter] motor control unavailable: %s" % _motor_exc, flush=True)
 
-try:
-    import Jetson.GPIO as GPIO
-except Exception as _gpio_exc:
-    GPIO = None
-    print("[counter] Jetson.GPIO unavailable: proximity input disabled: %s" % _gpio_exc, flush=True)
-
 try:                                           # USB3 Vision (Hikrobot) cameras
     import gi
     gi.require_version("Aravis", "0.8")
@@ -94,6 +87,20 @@ RUN_FILE = CONFIG / "run.json"
 THRESH_FILE = CONFIG / "counter.json"
 CATALOGUE = HERE / "ui" / "data" / "products.json"
 CAMERA_FILE = CONFIG / "camera.json"
+# Reports database: on this machine's own storage (the SD card), not a mount.
+DATA_DIR = pathlib.Path(os.environ.get("PROINSPECT_DATA", str(pathlib.Path.home() / "proinspect-data")))
+REPORTS_DB_PATH = DATA_DIR / "proinspect.db"
+
+
+def _reports_remote_url():
+    """Reports live on the HMI Pi when config/reports_remote.json names it; otherwise a local DB."""
+    try:
+        return str(json.loads((pathlib.Path(__file__).resolve().parent / "config" / "reports_remote.json").read_text()).get("url", "")).strip()
+    except (OSError, ValueError):
+        return ""
+
+
+REPORTS_REMOTE = None     # RemoteReportsDB once the service is up (None = local storage)
 CODEWIN_FILE = CONFIG / "code_window.json"   # per product: where the code sits on the pack
 MOTOR_FILE = CONFIG / "motor.json"           # conveyor drive settings, see motor_control.py
 DEBUG_DIR = HERE / "debug" / "packs"
@@ -182,77 +189,6 @@ WATCHDOG_SECONDS = 6.0             # no frame for this long -> capture child kil
 STALE_SECONDS = 3.0                # no frame for this long -> reported offline
 RESCAN_SECONDS = 2.0
 
-# proximity sensor
-# Optional industrial trigger input. It is deliberately OFF by default so the
-# original camera-only counter remains unchanged until the electrical interface
-# and the Jetson header pin have been verified on the actual machine.
-PROXIMITY_TRIGGER = os.environ.get("PROINSPECT_PROXIMITY_TRIGGER", "0") == "1"
-PROXIMITY_PIN = int(os.environ.get("PROINSPECT_PROXIMITY_PIN", "15"))
-PROXIMITY_ACTIVE_LOW = os.environ.get("PROINSPECT_PROXIMITY_ACTIVE_LOW", "0") == "1"
-PROXIMITY_PENDING_SECONDS = float(os.environ.get("PROINSPECT_PROXIMITY_PENDING_SECONDS", "3.0"))
-
-class ProximitySensor:
-    """Read an optional Jetson GPIO trigger without changing the camera path."""
-
-    def __init__(self, pin=PROXIMITY_PIN, active_low=PROXIMITY_ACTIVE_LOW, enabled=PROXIMITY_TRIGGER):
-        self.pin = pin
-        self.active_low = active_low
-        self.enabled = bool(enabled)
-        self.available = False
-        self.detected = False
-        self.rising = False
-        self.falling = False
-        self.last_error = ""
-        if not self.enabled:
-            return
-        if GPIO is None:
-            self.last_error = "Jetson.GPIO is not installed"
-            print("[proximity] trigger requested but Jetson.GPIO is unavailable", flush=True)
-            return
-        try:
-            GPIO.setmode(GPIO.BOARD)
-            GPIO.setup(self.pin, GPIO.IN)
-            self.available = True
-            print("[proximity] enabled: BOARD pin %d, active_%s" %
-                  (self.pin, "low" if self.active_low else "high"), flush=True)
-        except Exception as exc:
-            self.last_error = str(exc)
-            print("[proximity] GPIO setup failed: %s" % exc, flush=True)
-
-    def update(self):
-        previous = self.detected
-        current = False
-        if self.available:
-            try:
-                value = GPIO.input(self.pin)
-                current = (value == GPIO.LOW) if self.active_low else (value == GPIO.HIGH)
-                self.last_error = ""
-            except Exception as exc:
-                self.last_error = str(exc)
-                current = False
-        self.detected = current
-        self.rising = current and not previous
-        self.falling = previous and not current
-        return {"detected": self.detected, "rising": self.rising, "falling": self.falling}
-
-    def status(self):
-        return {
-            "enabled": self.enabled,
-            "available": self.available,
-            "pin": self.pin,
-            "active_low": self.active_low,
-            "detected": self.detected,
-            "last_error": self.last_error,
-        }
-
-    def close(self):
-        if GPIO is not None and self.available:
-            try:
-                GPIO.cleanup(self.pin)
-            except Exception:
-                pass
-
-
 
 # Presence is measured on the reduced grey decode (~320 px wide).
 LEARN_FRAMES = 15                  # ~half a second of clear belt
@@ -275,6 +211,10 @@ GPU_ATTEMPTS = 6
 # is already read both ways up (no 180-degree classifier engine), so 270 is the
 # 90 pass turned over; PROINSPECT_READ_ROTATIONS=0,90 drops it (see bench/).
 READ_ROTATIONS = tuple(int(x) for x in os.environ.get("PROINSPECT_READ_ROTATIONS", "0,90,270").split(",") if x.strip())
+# Once a pack has been read in the orientation the last pack lay in, the other two turns are
+# skipped (they cost ~150 ms each and found nothing new on this line). A later look at the same
+# pack, ~0.3 s on, still runs the normal order. PROINSPECT_FAST_ROTATION=0 turns this off.
+FAST_ROTATION = os.environ.get("PROINSPECT_FAST_ROTATION", "1") != "0"
 # Stop reading as soon as every label field the recipe lists has been found in
 # this look (the extra rotations and tiles only re-read the same words). A look
 # that stopped early and does not end in a clean PASS is redone in full, so a
@@ -2104,6 +2044,9 @@ class Reader(threading.Thread):
                     if early and self._fields_complete(run, job["n"]):
                         self._stopped = self._stopped or "all fields read"
                         break                  # the other rotations would re-read the same words
+                    if (FAST_ROTATION and rots is None and rot == self.rotate_hint
+                            and rr["text"] and rr.get("conf", 0) >= LEGIBLE_CONF):
+                        break                  # the known orientation read the pack: turning it 90/270 finds nothing new
                 best["all_lines"] = pooled
                 return best
             if early and r is not None and self._fields_complete(run, job["n"]):
@@ -2550,20 +2493,20 @@ class Service:
         th = self._load_thresholds()
         self.counter = ProductCounter(self.gate, enter=th["enter"], leave=th["leave"])
         self.run = RunState(RUN_FILE)
-        self.proximity = ProximitySensor()
-        self.sensor_pending = False
-        self.sensor_pending_at = 0.0
-        self.sensor_sequence = 0
-        # In the new sensor-trigger mode the camera still runs continuously,
-        # but the sensor is the event that authorises an inspection. The old
-        # camera-only callback remains the default when the feature is OFF.
-        self.sensor_trigger_enabled = self.proximity.enabled and self.proximity.available
-        self.counter.on_count = None if self.sensor_trigger_enabled else self.run.bump
+        self.counter.on_count = self.run.bump
         self.reader = Reader(self.run)
         self.motor = self._load_motor()
         self.motor_last_request = None
         from reports_integration import ReportsIntegration
-        self.reports = ReportsIntegration("/mnt/proinspect-data/proinspect.db")
+        global REPORTS_REMOTE
+        _url = _reports_remote_url()
+        if _url:
+            from reports_remote import RemoteReportsDB
+            REPORTS_REMOTE = RemoteReportsDB(_url, DATA_DIR / "reports_outbox")
+            print("[reports] storing reports on %s (outbox %s)" % (_url, DATA_DIR / "reports_outbox"), flush=True)
+            self.reports = ReportsIntegration(None, db=REPORTS_REMOTE)
+        else:
+            self.reports = ReportsIntegration(str(REPORTS_DB_PATH))
         self._reports_initialized = False
         self.reports_error = ""
         self.reports_queue = queue.Queue(maxsize=1000)
@@ -2605,7 +2548,7 @@ class Service:
         threading.Thread(target=self._supervise, daemon=True).start()
 
     def close(self):
-        """Release the GPU engines and the GPIO line; safe to call twice."""
+        """Release the GPU engines; safe to call twice."""
         if getattr(self, "closing", False):
             return
         # Stop the supervisor respawning a camera while we tear down.
@@ -2623,7 +2566,6 @@ class Service:
                 pass
             cam.join(timeout=4.0)
         self.reader.close()
-        self.proximity.close()
         try:
             self.motor.close()
         except Exception as exc:
@@ -3099,6 +3041,9 @@ class Service:
         if not snap.get("active"):
             return
         if self._reports_key(snap) != self._reports_run_key:
+            if time.time() - getattr(self, "_reports_warned", 0) > 30:
+                self._reports_warned = time.time()
+                print("[reports] result for pack %s dropped: run changed since its batch began" % result.get("n"), flush=True)
             return
         current = self.run.snapshot()
         if not current.get("active"):
@@ -3146,6 +3091,34 @@ class Service:
             finally:
                 self.reports_queue.task_done()
 
+    def _report_unread(self, snap):
+        """Before a batch closes: packs the camera counted that never got a result are recorded as 'not read'."""
+        try:
+            if self._reports_initialized and snap and snap.get("active") and snap.get("count"):
+                self.reports.fill_unread(int(snap["count"]))
+        except Exception as exc:
+            self.reports_error = str(exc)
+            print("[reports] could not record unread packs: %s" % exc, flush=True)
+
+    def reset_run(self):
+        """
+        Zero the count of the current run. Pack numbers start again from 1, so the
+        Reports batch is closed and a new one opened; the run's started_at also
+        changes, and results keyed to the old one would otherwise be dropped.
+        """
+        self._reports_switching = True
+        try:
+            self.reports_queue.join()
+            self._report_unread(self.run.snapshot())
+            snap = self.run.reset()
+            if self._reports_initialized and snap.get("active"):
+                self.reports.close_batch()
+                self._reports_run_key = None
+                self._ensure_reports_batch(snap)
+            return snap
+        finally:
+            self._reports_switching = False
+
     def stop_run(self):
         # Ask the conveyor to stop first. The inspection run is closed whatever
         # the drive answers; the answer is reported, never assumed.
@@ -3156,6 +3129,7 @@ class Service:
             self.run.stop()
             if hasattr(self, "reports_queue"):
                 self.reports_queue.join()
+            self._report_unread(snap)
             if self._reports_initialized:
                 self.reports.close_batch()
             self._reports_run_key = None
@@ -3175,7 +3149,10 @@ class Service:
             # Drain queued writes before changing the active Reports batch.
             self.reports_queue.join()
             expected, rotate = self.catalogue_lookup(product, recipe)
-            prev = self.run.snapshot().get("product", "")
+            prev_snap = self.run.snapshot()
+            prev = prev_snap.get("product", "")
+            if prev_snap.get("active") and (product != prev or recipe != prev_snap.get("recipe", "")):
+                self._report_unread(prev_snap)      # the old batch is about to close
             snap, new = self.run.start(product, recipe, expected=expected, rotate=rotate)
             self._load_code_window(product)
             self._load_batches(product)
@@ -3259,19 +3236,9 @@ class Service:
         Both capture paths end here: a grey work image plus the raw JPEG it came
         from and, on the hardware path, the decoder's full-size frame (`full`).
 
-        Camera frames are still analysed continuously. When the optional sensor
-        trigger is enabled, its rising edge creates an inspection request; the
-        first useful camera track then starts the existing OCR/transit pipeline.
-        The original camera-only counting path is untouched when the trigger is
-        disabled (the default).
+        Camera frames are analysed continuously; camera presence is the count
+        trigger.
         """
-        sensor_event = self.proximity.update()
-        if self.sensor_trigger_enabled and sensor_event["rising"]:
-            if self.run.snapshot()["active"]:
-                self.sensor_pending = True
-                self.sensor_pending_at = now
-                print("[proximity] product detected -> waiting for camera view", flush=True)
-
         was_learning = self.counter.learning()
         counted = self.counter.feed(work, now)
         if was_learning and not self.counter.learning():
@@ -3296,28 +3263,6 @@ class Service:
         if work is None or jpg is None:
             return
 
-        if self.sensor_trigger_enabled:
-            # Do not use the camera's presence threshold as the count trigger.
-            # ProductCounter.feed() still runs because its track/sharpness data
-            # are needed by the existing camera/OCR code. Its count callback is
-            # disabled above in sensor mode, so no duplicate run count occurs.
-            if self.sensor_pending:
-                _in_gate, _armed, track, _seq = self.counter.snapshot()
-                if track is not None and self.transit is None:
-                    self.run.bump(now)
-                    self.sensor_sequence += 1
-                    self.sensor_pending = False
-                    print("[proximity] camera confirmed product -> inspection #%d" %
-                          self.run.snapshot()["count"], flush=True)
-                    self._watch_transit(jpg, work, now, True, full)
-                elif now - self.sensor_pending_at > PROXIMITY_PENDING_SECONDS:
-                    print("[proximity] trigger expired before product entered camera view", flush=True)
-                    self.sensor_pending = False
-            else:
-                self._watch_transit(jpg, work, now, False, full)
-            return
-
-        # Original behaviour: camera presence itself is the count trigger.
         self._watch_transit(jpg, work, now, counted, full)
 
     def _watch_transit(self, jpg, work, now, counted, full=None):
@@ -3335,12 +3280,16 @@ class Service:
             if not run["active"]:
                 self.transit = None
                 return
+            self._log_transit(now, "next pack counted")
             self.transit = {"n": run["count"], "seq": seq, "best": None, "best_score": -1.0,
                             "inside": 0, "fired": 0, "fired_score": -1.0, "fired_at": 0.0,
-                            "started": now}
+                            "started": now, "frames": 0, "tracked": 0, "centred": 0}
         tr = self.transit
         if tr is None:
             return
+        tr["frames"] = tr.get("frames", 0) + 1
+        if track is not None:
+            tr["tracked"] = tr.get("tracked", 0) + 1
 
         gpu = self.reader.gpu is not None
         max_attempts = GPU_ATTEMPTS if gpu else 2
@@ -3374,6 +3323,8 @@ class Service:
                 tr["best"] = (jpg, full, dict(track), sharp)
                 tr["best_score"] = score
             tr["inside"] = tr["inside"] + 1 if (inside and centred) else 0
+            if inside and centred:
+                tr["centred"] = tr.get("centred", 0) + 1
             tr["max_sharp"] = max(tr.get("max_sharp", 0.0), sharp if inside else 0.0)
             sharp_enough = inside and centred and sharp >= SHARP_FRACTION * tr["max_sharp"]
             if tr["fired"] == 0 and tr["inside"] >= self.inside_frames and sharp_enough:
@@ -3387,20 +3338,24 @@ class Service:
                 tr["best_score"] = max(tr["best_score"], score)
                 self._fire(tr, tr["fired"] + 1, now)
 
-        if self.sensor_trigger_enabled:
-            # The sensor is upstream of the camera, so its LOW/falling edge can
-            # happen before the pack leaves the camera view. Do not use the old
-            # gate-clear rule here; let the existing transit timeout handle the
-            # final read while the product is still visible.
-            cleared = False
-        else:
-            cleared = armed and not in_gate
+        cleared = armed and not in_gate
         timed_out = now - tr["started"] > TRANSIT_MAX_SECONDS
         if cleared or timed_out:
             if tr["best"] is not None and tr["fired"] < max_attempts and (
                     tr["fired"] == 0 or tr["best_score"] > tr["fired_score"] * 1.05):
                 self._fire(tr, tr["fired"] + 1, now)
+            self._log_transit(now, "timed out" if timed_out and not cleared else "gate cleared")
             self.transit = None
+
+    def _log_transit(self, now, why):
+        tr = self.transit
+        if not tr or "frames" not in tr:
+            return
+        dur = now - tr["started"]
+        print("[transit] pack %s: %d frames seen in %.2f s (%.0f fps), pack tracked in %d, "
+              "centred in %d, read on %d look(s) (%s)"
+              % (tr["n"], tr["frames"], dur, tr["frames"] / dur if dur > 0 else 0.0,
+                 tr["tracked"], tr["centred"], tr["fired"], why), flush=True)
 
     def _fire(self, tr, attempt, now):
         jpg, full, track, sharp = tr["best"]
@@ -3479,14 +3434,16 @@ class Service:
             "run": self.run.snapshot(),
             "gate": self.gate,
             "stream_fps": STREAM_FPS,
-            "proximity": self.proximity.status(),
-            "proximity_trigger": self.sensor_trigger_enabled,
-            "proximity_pending": self.sensor_pending,
             "motor": self._motor_status(),
             "now": time.time(),
         }
         s.update(self.reader.status())
         s["code_window"] = self.reader.code_window
+        # False while the pack is still being looked at (in the gate, or a look is
+        # queued or running): a FAIL shown now may be replaced by a better look.
+        tr, cur_n = self.transit, (s.get("ocr") or {}).get("n")
+        s["ocr_final"] = not (s.get("ocr_busy") or s.get("ocr_pending")
+                              or (tr is not None and cur_n is not None and tr.get("n") == cur_n))
         return s
 
 
@@ -3639,6 +3596,81 @@ def is_panel_peer(host):
     return is_loopback(host) or host in PANEL_PEERS
 
 
+REPORTS_AUTH = None
+_CATALOGUE_LOCK = threading.Lock()
+_DATE_RE = re.compile(r"^\d{1,2}[/.-]\d{1,2}[/.-]\d{2,4}$")
+
+
+def add_recipe_to_catalogue(d):
+    """
+    Append a recipe to a product in ui/data/products.json.
+
+    The sample (what the label should say) and the keywords (what must be read
+    off the pack) are built from the form: batch no., packing date, MRP, unit
+    price, best-before and any other fixed lines (product name, net weight...).
+    Raises ValueError with a message for the operator when something is wrong.
+    """
+    def clean(k, limit=60):
+        v = " ".join(str(d.get(k, "") or "").split())
+        if len(v) > limit:
+            raise ValueError("%s is too long" % k.replace("_", " "))
+        return v
+    pid = clean("product_id", 40)
+    name = clean("name", 60)
+    if not name:
+        raise ValueError("Give the recipe a name")
+    batch, pdate, mrp, usp, bbe = (clean(k, 30) for k in ("batch_no", "packing_date", "mrp", "usp", "best_before"))
+    for label, v in (("Packing date", pdate), ("Best before", bbe)):
+        if v and not _DATE_RE.match(v):
+            raise ValueError("%s must look like 01/12/2026" % label)
+    for label, v in (("MRP", mrp), ("USP", usp)):
+        if v and not re.match(r"^\d+(\.\d+)?$", v):
+            raise ValueError("%s must be a number like 139.00" % label)
+    extras = [" ".join(str(x).split()) for x in (d.get("extras") or []) if str(x).strip()][:12]
+    if any(len(x) > 60 for x in extras):
+        raise ValueError("an extra line is too long")
+    lines = []
+    if batch: lines.append("Batch No: " + batch)
+    if pdate: lines.append("Date Of Packing: " + pdate)
+    if mrp: lines.append("MRP: Rs. " + mrp)
+    if usp: lines.append("USP Rs. " + usp + " Per g")
+    if bbe: lines.append("Best Before: " + bbe)
+    keywords = extras + [v for v in (batch, pdate, mrp, usp, bbe) if v]
+    if not keywords:
+        raise ValueError("Enter at least one detail to check on the label")
+    with _CATALOGUE_LOCK:
+        cat = json.loads(CATALOGUE.read_text())
+        prod = [p for p in cat.get("products", []) if p.get("id") == pid]
+        if not prod:
+            raise ValueError("Product not found")
+        prod = prod[0]
+        for r in prod.get("recipes", []):
+            if r.get("name", "").strip().lower() == name.lower():
+                raise ValueError("This product already has a recipe called '%s'" % name)
+            if batch and batch.upper() in [str(k).upper() for k in (r.get("keywords") or [])]:
+                raise ValueError("Batch %s is already a recipe of this product" % batch)
+        top = 0
+        for p in cat.get("products", []):
+            for r in p.get("recipes", []):
+                m = re.match(r"^RCP-(\d+)$", str(r.get("id", "")))
+                if m:
+                    top = max(top, int(m.group(1)))
+        rec = {"id": "RCP-%d" % (top + 1), "name": name,
+               "printer": clean("printer", 40) or "Inkjet", "lines": len(lines),
+               "sample": "\n".join(lines), "default": False,
+               "note": clean("note", 120), "keywords": keywords}
+        if d.get("default"):
+            for r in prod.setdefault("recipes", []):
+                r["default"] = False
+            rec["default"] = True
+        elif not prod.get("recipes"):
+            rec["default"] = True
+        prod.setdefault("recipes", []).append(rec)
+        _atomic_write(CATALOGUE, json.dumps(cat, indent=1, ensure_ascii=False))
+    print("[catalogue] recipe %s '%s' added to %s" % (rec["id"], name, pid), flush=True)
+    return {"ok": True, "recipe": rec}
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -3684,7 +3716,80 @@ class Handler(BaseHTTPRequestHandler):
     def _json(self, obj, code=200):
         self._send(json.dumps(obj).encode(), "application/json", code)
 
+    def _body_json(self):
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            n = 0
+        if n <= 0 or n > 4096:
+            return {}
+        try:
+            d = json.loads(self.rfile.read(n).decode("utf-8"))
+            return d if isinstance(d, dict) else {}
+        except (ValueError, UnicodeDecodeError):
+            return {}
+
+    def _reports_admin(self, path):
+        """Password-protected Reports actions. JSON body, POST only; the password never travels in a URL."""
+        client = self.client_address[0] if self.client_address else ""
+        if "application/json" not in str(self.headers.get("Content-Type", "")).lower():
+            return self._json({"ok": False, "error": "JSON required"}, 415)
+        b = self._body_json()
+        if REPORTS_REMOTE is not None:      # storage and the admin password live on the Pi
+            code, data = REPORTS_REMOTE.proxy("POST", path, b, client)
+            return self._json(data, code)
+        from reports_auth import AdminAuth
+        global REPORTS_AUTH
+        if REPORTS_AUTH is None:
+            REPORTS_AUTH = AdminAuth(CONFIG / "reports_admin.json")
+        auth = REPORTS_AUTH
+        try:
+            if path == "/api/reports/password/set":        # first time only
+                auth.set_initial(str(b.get("new", "")))
+                return self._json({"ok": True})
+            if path == "/api/reports/password/change":
+                if not auth.change(str(b.get("old", "")), str(b.get("new", "")), client):
+                    return self._json({"ok": False, "error": "Wrong password"}, 403)
+                return self._json({"ok": True})
+            if path == "/api/reports/delete":
+                if not auth.has_password():
+                    return self._json({"ok": False, "error": "no_password", "need_password": True}, 403)
+                if not auth.check(str(b.get("password", "")), client):
+                    return self._json({"ok": False, "error": "Wrong password"}, 403)
+                from reports_db import ReportsDB
+                packs = ReportsDB(str(REPORTS_DB_PATH)).delete_batch(
+                    str(b.get("batch_id", "")), actor_id="admin")
+                print("[reports] batch %s deleted (%d packs) from %s" % (b.get("batch_id"), packs, client), flush=True)
+                return self._json({"ok": True, "packs": packs})
+        except PermissionError as exc:
+            return self._json({"ok": False, "error": str(exc)}, 429)
+        except ValueError as exc:
+            return self._json({"ok": False, "error": str(exc)}, 400)
+        except Exception as exc:
+            return self._json({"ok": False, "error": str(exc)}, 503)
+        return self._json({"ok": False, "error": "not found"}, 404)
+
+    def _add_recipe(self):
+        """Add a recipe to the catalogue from the Recipe page's form (station panel only)."""
+        if not self._from_panel():
+            return self._json({"ok": False, "error": "recipes can only be added from the station panel"}, 403)
+        if "application/json" not in str(self.headers.get("Content-Type", "")).lower():
+            return self._json({"ok": False, "error": "JSON required"}, 415)
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(n).decode("utf-8")) if 0 < n <= 20000 else {}
+            return self._json(add_recipe_to_catalogue(body if isinstance(body, dict) else {}))
+        except ValueError as exc:
+            return self._json({"ok": False, "error": str(exc)}, 400)
+        except OSError as exc:
+            return self._json({"ok": False, "error": "could not save: %s" % exc}, 503)
+
     def do_POST(self):
+        path = self.path.split("?")[0]
+        if path == "/api/catalogue/recipe":
+            return self._add_recipe()
+        if path.startswith("/api/reports/"):
+            return self._reports_admin(path)
         self.do_GET()
 
     def do_GET(self):
@@ -3697,8 +3802,19 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/diagnostics":
             self._json(DIAGNOSTICS.snapshot())
             
+        elif path in ("/api/reports/auth_status", "/api/reports/batches") and REPORTS_REMOTE is not None:
+            code, data = REPORTS_REMOTE.proxy("GET", path)
+            if code == 200 and path.endswith("batches"):
+                data["pending"] = REPORTS_REMOTE.pending()     # results still queued for the Pi
+            self._json(data, code)
+        elif path == "/api/reports/auth_status":
+            from reports_auth import AdminAuth
+            global REPORTS_AUTH
+            if REPORTS_AUTH is None:
+                REPORTS_AUTH = AdminAuth(CONFIG / "reports_admin.json")
+            self._json({"ok": True, "has_password": REPORTS_AUTH.has_password()})
         elif path == "/api/reports/batches":
-            db_path = pathlib.Path("/mnt/proinspect-data/proinspect.db")
+            db_path = REPORTS_DB_PATH
             if not db_path.exists():
                 self._json({"ok": True, "batches": []})
             else:
@@ -3782,7 +3898,7 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/run/reset":
             svc.reader.clear()
             svc.transit = None
-            self._json({"ok": True, "run": svc.run.reset()})
+            self._json({"ok": True, "run": svc.reset_run()})
 
         elif path == "/motor/status":
             self._json(svc._motor_status())
@@ -3873,13 +3989,14 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(page.read_bytes(), "text/html; charset=utf-8")
             except OSError:
                 self._json({"ok": False, "error": "UI page unavailable"}, 500)
-        elif path in ("/app.css", "/fonts.css", "/app.js", "/logo-icon.png",
+        elif path in ("/app.css", "/fonts.css", "/app.js", "/osk.js", "/logo-icon.png",
                       "/data/products.json", "/products.html"):
             ui_dir = pathlib.Path(__file__).resolve().parent / "ui"
             relative = {
                 "/app.css": "app.css",
                 "/fonts.css": "fonts.css",
                 "/app.js": "app.js",
+                "/osk.js": "osk.js",
                 "/logo-icon.png": "logo-icon.png",
                 "/data/products.json": "data/products.json",
                 "/products.html": "products.html",
@@ -3905,7 +4022,7 @@ if __name__ == "__main__":
     import traceback
     SVC = Service()
     # systemd stops the unit with SIGTERM: turn it into a normal exit so the
-    # engines and the GPIO line are released below.
+    # engines are released below.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     srv = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
     srv.daemon_threads = True

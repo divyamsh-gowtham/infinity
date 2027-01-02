@@ -79,6 +79,15 @@ class ReportsDB:
                     ON pack_inspections(inspected_at)""",
                 """CREATE INDEX IF NOT EXISTS inspection_verdict_idx
                     ON pack_inspections(verdict)""",
+                """CREATE TABLE IF NOT EXISTS deleted_batches (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    deleted_at REAL NOT NULL,
+                    batch_id TEXT NOT NULL,
+                    physical_batch_number TEXT NOT NULL DEFAULT '',
+                    product_id TEXT NOT NULL DEFAULT '',
+                    packs INTEGER NOT NULL DEFAULT 0,
+                    actor_id TEXT NOT NULL DEFAULT ''
+                )""",
                 """CREATE TABLE IF NOT EXISTS inspection_events (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     batch_id TEXT REFERENCES production_batches(id),
@@ -110,14 +119,19 @@ class ReportsDB:
             conn.close()
 
     def create_batch(self, product_id, recipe_id, physical_batch_number="",
-                     operator_id="", started_at=None, notes=""):
+                     operator_id="", started_at=None, notes="", batch_id=None):
+        """batch_id lets a remote caller pick the id so a replayed call is idempotent."""
         if not product_id or not recipe_id:
             raise ValueError("product_id and recipe_id are required")
         now = time.time() if started_at is None else float(started_at)
-        batch_id = str(uuid.uuid4())
+        batch_id = str(batch_id) if batch_id else str(uuid.uuid4())
         conn = self._connect()
         try:
             conn.execute("BEGIN IMMEDIATE")
+            if conn.execute("SELECT 1 FROM production_batches WHERE id=?",
+                            (batch_id,)).fetchone():
+                conn.rollback()
+                return batch_id
             active = conn.execute(
                 "SELECT id FROM production_batches WHERE status='active'"
             ).fetchone()
@@ -237,6 +251,42 @@ class ReportsDB:
         finally:
             conn.close()
 
+    def fill_unread(self, batch_id, count, inspected_at=None):
+        """
+        Record every pack 1..count that has no result as verdict 'none' (counted
+        by the camera, never read). Packs that already have a result are left
+        alone, so it is safe to call more than once. Returns how many were added.
+        """
+        count = max(0, min(int(count or 0), 1_000_000))
+        now = time.time() if inspected_at is None else float(inspected_at)
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            b = conn.execute("SELECT product_id, recipe_id FROM production_batches WHERE id=?",
+                             (batch_id,)).fetchone()
+            if b is None:
+                raise ValueError("Unknown batch")
+            before = conn.total_changes
+            conn.executemany("""
+                INSERT OR IGNORE INTO pack_inspections
+                (batch_id, pack_number, inspected_at, verdict, product_id, recipe_id,
+                 rejection_reason, evidence, updated_at)
+                VALUES (?, ?, ?, 'none', ?, ?, 'Not read',
+                        'Counted by the camera but no result was read for this pack', ?)
+            """, [(batch_id, n, now, b["product_id"], b["recipe_id"], now)
+                  for n in range(1, count + 1)])
+            added = conn.total_changes - before
+            if added:
+                self._event(conn, batch_id, "", "unread_packs_recorded",
+                            {"count": added, "pack_total": count}, now)
+            conn.commit()
+            return added
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
     def get_active_batch(self):
         """Return the single active batch, or None if no batch is active."""
         conn = self._connect()
@@ -257,7 +307,8 @@ class ReportsDB:
                 SELECT b.*,
                     COUNT(i.id) AS inspected_packs,
                     SUM(CASE WHEN i.verdict='pass' THEN 1 ELSE 0 END) AS passed,
-                    SUM(CASE WHEN i.verdict='fail' THEN 1 ELSE 0 END) AS failed
+                    SUM(CASE WHEN i.verdict='fail' THEN 1 ELSE 0 END) AS failed,
+                    SUM(CASE WHEN i.verdict='none' THEN 1 ELSE 0 END) AS not_read
                 FROM production_batches b
                 LEFT JOIN pack_inspections i ON i.batch_id=b.id
                 GROUP BY b.id
@@ -298,6 +349,39 @@ class ReportsDB:
                 raise ValueError("Only a closed batch can be archived")
             self._event(conn, batch_id, actor_id, "batch_archived", {})
             conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def delete_batch(self, batch_id, actor_id=""):
+        """Permanently remove a finished batch with its packs and events.
+
+        The active batch cannot be deleted. A one-line record of the deletion
+        (who, when, how many packs) is kept in deleted_batches.
+        """
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT * FROM production_batches WHERE id=?",
+                               (batch_id,)).fetchone()
+            if row is None:
+                raise ValueError("Batch not found")
+            if row["status"] == "active":
+                raise ValueError("The running batch cannot be deleted. Stop the run first.")
+            packs = conn.execute("SELECT COUNT(*) FROM pack_inspections WHERE batch_id=?",
+                                 (batch_id,)).fetchone()[0]
+            conn.execute("DELETE FROM pack_inspections WHERE batch_id=?", (batch_id,))
+            conn.execute("DELETE FROM inspection_events WHERE batch_id=?", (batch_id,))
+            conn.execute("DELETE FROM production_batches WHERE id=?", (batch_id,))
+            conn.execute("""INSERT INTO deleted_batches
+                (deleted_at, batch_id, physical_batch_number, product_id, packs, actor_id)
+                VALUES (?,?,?,?,?,?)""",
+                (time.time(), batch_id, row["physical_batch_number"], row["product_id"],
+                 packs, actor_id))
+            conn.commit()
+            return packs
         except Exception:
             conn.rollback()
             raise
